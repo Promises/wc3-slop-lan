@@ -8,7 +8,7 @@ import time
 
 import maul
 from maul import BLUE, RED, sync
-from slop import TestFailed
+from slop import TestFailed, needs_clients
 
 # Race shop items (Beginner races); a normal pick costs the starting lumber
 HUMAN_TOWN_HALL = 'I006'
@@ -24,12 +24,14 @@ def picked(game, player):
     return any(f'p{player} ' in line for line in game.events('pick'))
 
 
+@needs_clients(2)
 def test_idle_lockstep(game):
     """Two clients left alone for a while stay in lockstep."""
     start = game.beat(0)['tick']
     game.wait_for('20 seconds of game time', lambda b: b['tick'] >= start + 200, timeout=60)
 
 
+@needs_clients(2)
 def test_commands_reach_both_clients(game):
     """A map chat command sent as a player runs once, as that player, on every client."""
     game.cmd(0, '-gold 1717')
@@ -40,6 +42,7 @@ def test_commands_reach_both_clients(game):
         raise TestFailed(f'the second client disagrees: {other.players}')
 
 
+@needs_clients(2)
 def test_races_and_first_wave(game):
     """Settings, a race pick each, and the first wave spawning - the start of every real game."""
     sync(game, 0, 'game-settings:0:0')
@@ -50,6 +53,7 @@ def test_races_and_first_wave(game):
     game.wait_for('the first wave to spawn', lambda b: b['wave'] >= 1 and b['creeps'] > 0, timeout=240)
 
 
+@needs_clients(2)
 def test_unit_orders(game):
     """A player's builder takes a move order through the library, the same on both clients."""
     sync(game, 0, 'game-settings:0:0')
@@ -184,6 +188,7 @@ def test_repick_starts_over(game):
         raise TestFailed('-repick took the hybrid builder: there is no repick from Hybrid Random')
 
 
+@needs_clients(2)
 def test_vote_ends_when_everyone_voted(game):
     """With the choice left to a vote, a vote ends as soon as both players have voted, well before
     its 10 seconds: first the game mode, then the difficulty."""

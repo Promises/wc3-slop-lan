@@ -121,9 +121,14 @@
                 // provider id instead the client stays online, where a local map is refused.
                 // Local is single player: a lobby made there is invisible to everyone else, so
                 // it is only for driving one instance into a map on its own.
-                function setProvider(local) {
-                    send('InitializeNetProvider', {});
-                    if (local) { send('InitializeLocalNetProvider', {}); }
+                // offline: only the LOCAL provider, never InitializeNetProvider. 3.0.1 removed the
+                // LAN provider and InitializeNetProvider starts a Battle.net sign-in there, so an
+                // offline host must avoid it (PROCEDURE #10842); InitializeLocalNetProvider works
+                // from the login screen with no sign-in. The 3.0.0 paths pass no offline flag and
+                // keep both messages exactly as before.
+                function setProvider(local, offline) {
+                    if (!offline) { send('InitializeNetProvider', {}); }
+                    if (local || offline) { send('InitializeLocalNetProvider', {}); }
                 }
 
                 var host = {wanted: null, tried: [], folder: null, made: false, announced: false};
@@ -134,7 +139,7 @@
                     host.folder = null;
                     host.made = false;
                     host.announced = false;
-                    setProvider(!!command.local);
+                    setProvider(!!command.local, !!command.offline);
                     note('listing maps for ' + command.map);
                     // The listing is not optional: a CreateLobby naming a map the engine has not
                     // just listed comes back "unavailable or corrupted", however right the path is

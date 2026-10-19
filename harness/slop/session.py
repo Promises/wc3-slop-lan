@@ -41,6 +41,22 @@ class NeedsLibrary(TestFailed):
     pass
 
 
+# The password a one-client offline LOOP lobby carries: the game is single-player and invisible to
+# anyone, so this only satisfies the page's "no password, non-stock map" guard.
+SOLO_PASSWORD = 'slop'
+
+
+def needs_clients(count):
+    """Mark a test with the number of clients it needs (default 1). The runner skips a test whose
+    need is more than the clients configured — so the one-client 3.0.1 mode skips the two-client
+    tests with a clear reason instead of failing them. Marked in code, not a comment list, so
+    `slop test` can choose."""
+    def mark(test):
+        test.clients_needed = count
+        return test
+    return mark
+
+
 def run_build(config: Config, log=print):
     if not config.build:
         raise RuntimeError('no map.build in the config')
@@ -108,6 +124,10 @@ class Session:
         self.seat = None
         self.host_log = None
         self.saved = False
+        # One-client offline LOOP mode (3.0.1, macOS): 3.0.1 removed the LAN provider, so a single
+        # client hosts a local LOOP game itself (no network host, no Battle.net sign-in) and is
+        # driven through the library's file channel. Two-client LOOP-as-LAN is wc3-re's Phase 1.
+        self.solo = not config.windows_build and config.build_line == '3.0.1' and config.clients == 1
         # Numbers the create requests, so each takes only its own units (create_later)
         self._create_tags = 0
 
@@ -149,8 +169,10 @@ class Session:
             # Offline: LAN needs no Battle.net, and a sign-in can sit in the login queue for minutes.
             # Not on the Windows build: its offline mode is switched off (FeatureFlags), and there
             # PlayOffline starts a Battle.net sign-in that pulls the client out of the LAN game;
-            # the local provider works from the login screen as it is
-            if not config.windows_build:
+            # the local provider works from the login screen as it is. Not in the solo 3.0.1 mode
+            # either: PlayOffline starts a sign-in on 3.0.1 (PROCEDURE #10842), and the client is
+            # left on the login screen so _play_solo can drive InitializeLocalNetProvider from there.
+            if not config.windows_build and not self.solo:
                 self.server.command(index + 1, 'raw', message='PlayOffline', payload={})
             self.client_pids.append(self._client_pid(index + 1))
         self.log(f'{config.clients} client(s) up, offline')
@@ -197,7 +219,10 @@ class Session:
         # screen is not known; a client can join the next game from the score screen as well
         # Closing the score screen of a client that played offline asks it to log in (the menus'
         # "logged out during game" path sends StartLogin), so it is sent offline again after
-        for number in range(1, self.config.clients + 1):
+        # The solo offline mode never signs in, so it skips both ScoreScreenClose (which can start a
+        # "logged out during game" login) and PlayOffline (a sign-in on 3.0.1); run solo with
+        # --fresh, which relaunches the client clean for each test rather than reusing it from here.
+        for number in (range(1, self.config.clients + 1) if not self.solo else ()):
             self.server.command(number, 'raw', message='ScoreScreenClose', payload={})
             if not self.config.windows_build:
                 self.server.command(number, 'raw', message='PlayOffline', payload={})
@@ -212,6 +237,8 @@ class Session:
         config = self.config
         for folder in self.folders:
             trace.clear(folder)
+        if self.solo:
+            return self._play_solo(timeout)
         self._start_host()
         # Pick the LAN path by build: Windows -> slop-activator; macOS 3.0.0 -> activate.sh's TCPN
         # switch; macOS 3.0.1 -> LOOP-as-LAN (3.0.1 removed the LAN provider). `lan` is None on the
@@ -257,6 +284,31 @@ class Session:
                        "the library's first heartbeat on every client")
         self.log(f'game {self.game_name} is on ({"active host, seat " + str(self.seat) if self.seat is not None else "hidden host"}'
                  f'{", library in" if self.library else ", no library"})')
+        self.save()
+
+    def _play_solo(self, timeout):
+        """3.0.1 one client, offline: no LAN provider and no network host, so the single client
+        hosts a local LOOP game itself and is driven through the library's file channel. It never
+        signs in to Battle.net — the page hosts with offline=true (InitializeLocalNetProvider only,
+        PROCEDURE #10842), and `cmd` falls back to the file channel because there is no host seat.
+
+        FIRST-LIVE to confirm on 24371 (can't be checked offline): that InitializeLocalNetProvider
+        hosts a local game from the login screen with no sign-in, and that the library's file
+        channel carries commands into a solo game. Run the first solo validation with `--fresh` so
+        each test relaunches the client (the between-tests score-screen path is not yet exercised)."""
+        config = self.config
+        if not self.library:
+            raise NeedsLibrary('the one-client offline mode drives the game only through the library')
+        self.seat = None
+        self.client_slots = [0]
+        # The client hosts a local LOOP lobby on the staged map (offline: local provider only)
+        self.server.command(1, 'host', map=config.map_file.name, folder=config.map_folder,
+                            directory=str(config.maps), gameName=self.game_name,
+                            password=SOLO_PASSWORD, local=True, offline=True)
+        self._wait(lambda: 'GAME_LOBBY' in self._screens(), 60, 'the local lobby to come up')
+        self.server.command(1, 'start')
+        self._wait(lambda: self.beat(0) is not None, timeout, 'the solo game and the library to come up')
+        self.log(f'game {self.game_name} is on (one client, offline LOOP, driven through the library file channel)')
         self.save()
 
     def _screens(self):
@@ -382,8 +434,11 @@ class Session:
 
     def cmd(self, player, line):
         """Runs a command line as a player (0-based slot) on every client: the library's built-ins
-        (.units, .order, .build, .gold, .lumber) or whatever the map's hooks take."""
+        (.units, .order, .build, .gold, .lumber) or whatever the map's hooks take. With no network
+        host (the solo offline mode) it goes through the library's file channel instead."""
         self._need_library()
+        if self.host_pid is None:
+            return self.file_command(player, line)
         reply = self.control(f'cmd {player} {line}')
         if not reply.startswith('queued'):
             raise TestFailed(f'the host refused "{line}": {reply}')
@@ -535,9 +590,11 @@ class Session:
 
     def check_in_step(self):
         """Fails when the host saw a desync, or when the clients' traces differ (handle ids aside)."""
-        log = (self.artifacts / 'host.log').read_text(errors='replace')
+        # The solo offline mode has no network host, so no host.log to scan for desyncs.
+        host_log = self.artifacts / 'host.log'
+        log = host_log.read_text(errors='replace') if host_log.exists() else ''
         if 'DESYNC' in log:
-            raise TestFailed(f'the host saw {log.count("DESYNC")} desync(s); see {self.artifacts / "host.log"}')
+            raise TestFailed(f'the host saw {log.count("DESYNC")} desync(s); see {host_log}')
         if not self.library or self.config.clients < 2:
             return
         # Handle ids are left out: local-only code (UI frames, effects one player sees) makes and

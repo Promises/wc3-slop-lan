@@ -69,6 +69,13 @@ def run(config: Config, wanted=(), log=print, reuse=True):
             started = time.time()
             summary = (fn.__doc__ or '').strip().splitlines()
             log(f'{name}: {summary[0] if summary else ""}')
+            # A test marked @needs_clients(N) is skipped when fewer are running (the one-client
+            # 3.0.1 mode skips the two-client tests rather than failing them), without a game.
+            needed = getattr(fn, 'clients_needed', 1)
+            if config.clients < needed:
+                log(f'  SKIP  needs {needed} clients, {config.clients} running  ({time.time() - started:.0f}s)')
+                results.append('SKIP')
+                continue
             try:
                 session = _game_for(config, name[5:], session, reuse, log)
                 fn(session)
