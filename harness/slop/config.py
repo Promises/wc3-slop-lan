@@ -10,6 +10,7 @@ are in, may start with ~, and may use ${VAR} or ${VAR:-default}. See docs/config
 """
 import os
 import pathlib
+import plistlib
 import re
 import tomllib
 from dataclasses import dataclass, field
@@ -20,6 +21,15 @@ CONFIG_NAME = 'slop.toml'
 CONFIGURATION = REPO / 'configuration.toml'
 CONFIGURATION_EXAMPLE = REPO / 'configuration.example.toml'
 MAP_FILES = ('*.w3x', '*.w3m')
+
+
+def version_line(version):
+    """The '3.0.x' line (the first three dotted parts) of a game version like '3.0.1.24371', which is
+    what picks the LAN path (3.0.0 vs 3.0.1); the fourth part is the build number. None stays None."""
+    if not version:
+        return None
+    parts = str(version).split('.')
+    return '.'.join(parts[:3]) if len(parts) >= 3 else str(version)
 
 
 class ConfigError(ValueError):
@@ -80,6 +90,27 @@ class Config:
         """The game is the Windows build (on Windows or under Wine): its menus cannot load our page,
         so slop-activator and the bridge stand in for it."""
         return self.game.suffix.lower() == '.exe'
+
+    @property
+    def build_version(self):
+        """The macOS game's version string, read from its app bundle's Info.plist
+        (CFBundleShortVersionString, e.g. '3.0.1.24371'); None for the Windows build (its version is
+        not read this way) or if the plist can't be read. The game binary is
+        <app>/Contents/MacOS/<exe>, so the plist is two levels up."""
+        if self.windows_build:
+            return None
+        plist = self.game.parent.parent / 'Info.plist'
+        try:
+            with open(plist, 'rb') as handle:
+                return plistlib.load(handle).get('CFBundleShortVersionString')
+        except (OSError, plistlib.InvalidFileException):
+            return None
+
+    @property
+    def build_line(self):
+        """The macOS game's '3.0.x' line, which selects the LAN path (3.0.0's activate.sh TCPN switch
+        vs 3.0.1's LOOP-as-LAN). None for the Windows build or an unreadable version."""
+        return version_line(self.build_version)
 
     @property
     def activator_dir(self):

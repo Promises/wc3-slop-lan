@@ -22,7 +22,7 @@ import sys
 import time
 import uuid
 
-from . import trace, webui
+from . import loop, trace, webui
 from . import config as config_module
 from .config import REPO, Config
 
@@ -213,11 +213,38 @@ class Session:
         for folder in self.folders:
             trace.clear(folder)
         self._start_host()
+        # Pick the LAN path by build: Windows -> slop-activator; macOS 3.0.0 -> activate.sh's TCPN
+        # switch; macOS 3.0.1 -> LOOP-as-LAN (3.0.1 removed the LAN provider). `lan` is None on the
+        # Windows build (its version is handled by slop-activator, not read here).
+        lan = None if config.windows_build else config.build_line
+        if lan == '3.0.1' and not loop.is_loop_build(config.game):
+            # The LOOP listing addresses are build-specific; this build's are not derived yet.
+            raise TestFailed(
+                f'3.0.1 LAN join is not wired for this build ({config.build_version}): the LOOP '
+                f'listing in harness/loop_listing.py targets {loop.BUILD_UUID} (3.0.1.24342, now '
+                f'rolled back). Re-derive the addresses for this build (wc3-re Phase 1) and update '
+                f'loop_listing.py before the 3.0.1 tests can run.')
         for number in range(1, config.clients + 1):
             if config.windows_build:
                 # slop-activator switches the provider the join rebuilds to TCPN; the bridge waits for it
                 self.server.command(number, 'lanjoin', gameName=self.game_name, keepProvider=False)
                 continue
+            if lan == '3.0.1':
+                # 3.0.1 has no LAN provider: the client selects LOOP and the host's game is listed in
+                # it (the one place the 3.0.1 LAN mechanism plugs in; see harness/loop_listing.py).
+                self.server.command(number, 'raw', message='InitializeNetProvider', payload={})
+                self.server.command(number, 'raw', message='InitializeLocalNetProvider', payload={})
+                time.sleep(2)
+                try:
+                    self.log(loop.list_host_game(self.client_pids[number - 1], loop.host_gameinfo()))
+                except RuntimeError as error:
+                    raise TestFailed(str(error))
+                self.server.command(number, 'lanjoin', gameName=self.game_name, keepProvider=True)
+                continue
+            if lan != '3.0.0':
+                raise TestFailed(f'unknown macOS game build {config.build_version!r}: no known LAN path '
+                                 f'(expected the 3.0.0 or 3.0.1 line)')
+            # macOS 3.0.0: activate.sh's TCPN switch (byte-for-byte as verified for 3.0.0.24268)
             subprocess.run(['bash', str(ACTIVATE), str(number), str(self.client_pids[number - 1])],
                            check=True, capture_output=True, timeout=90,
                            env=dict(os.environ, WC3_SERVER=config.server, WC3_GAME=str(config.game)))
