@@ -22,7 +22,7 @@ import sys
 import time
 import uuid
 
-from . import loop, trace, webui
+from . import loop, offline_301, trace, webui
 from . import config as config_module
 from .config import REPO, Config
 
@@ -146,6 +146,10 @@ class Session:
                                'or `slop down` if a session was left up')
         if not config.map_file.is_file():
             raise RuntimeError(f'no map at {config.map_file}' + (' (build it: slop up --build)' if config.build else ''))
+        # Never launch a client that would sign in to Battle.net on its own (3.0.1, FACT #11124)
+        blocked = offline_301.launch_blocked_reason(config)
+        if blocked:
+            raise RuntimeError(blocked)
         self.artifacts.mkdir(parents=True, exist_ok=True)
         ensure_host_binary(config, self.log)
         self._stage()
@@ -244,28 +248,20 @@ class Session:
         # switch; macOS 3.0.1 -> LOOP-as-LAN (3.0.1 removed the LAN provider). `lan` is None on the
         # Windows build (its version is handled by slop-activator, not read here).
         lan = None if config.windows_build else config.build_line
-        if lan == '3.0.1' and not loop.is_loop_build(config.game):
-            # The LOOP listing addresses are build-specific; this build's are not derived yet.
-            raise TestFailed(
-                f'3.0.1 LAN join is not wired for this build ({config.build_version}): the LOOP '
-                f'listing in harness/loop_listing.py targets {loop.BUILD_UUID} (3.0.1.24342, now '
-                f'rolled back). Re-derive the addresses for this build (wc3-re Phase 1) and update '
-                f'loop_listing.py before the 3.0.1 tests can run.')
         for number in range(1, config.clients + 1):
             if config.windows_build:
                 # slop-activator switches the provider the join rebuilds to TCPN; the bridge waits for it
                 self.server.command(number, 'lanjoin', gameName=self.game_name, keepProvider=False)
                 continue
             if lan == '3.0.1':
-                # 3.0.1 has no LAN provider: the client selects LOOP and the host's game is listed in
-                # it (the one place the 3.0.1 LAN mechanism plugs in; see harness/loop_listing.py).
-                self.server.command(number, 'raw', message='InitializeNetProvider', payload={})
+                # 3.0.1 has no LAN provider: each client reaches offline menus (pluggable, pending the
+                # local override — FACT #11124), selects its LOOP provider, is given the LAN join by
+                # Method A (per-client lldb, FACT #11097), then joins. No InitializeNetProvider — it
+                # starts a Battle.net sign-in. (The launch guard already refuses 3.0.1 until ready.)
+                self._refuse_if_signing_in()
+                offline_301.reach_offline_menus(self, number)
                 self.server.command(number, 'raw', message='InitializeLocalNetProvider', payload={})
-                time.sleep(2)
-                try:
-                    self.log(loop.list_host_game(self.client_pids[number - 1], loop.host_gameinfo()))
-                except RuntimeError as error:
-                    raise TestFailed(str(error))
+                offline_301.method_a_join(self, number, self.client_pids[number - 1], loop.host_gameinfo())
                 self.server.command(number, 'lanjoin', gameName=self.game_name, keepProvider=True)
                 continue
             if lan != '3.0.0':
@@ -301,6 +297,10 @@ class Session:
             raise NeedsLibrary('the one-client offline mode drives the game only through the library')
         self.seat = None
         self.client_slots = [0]
+        # Reach offline menus first (pluggable, pending the 3.0.1 local override — FACT #11124), and
+        # never proceed into a sign-in screen
+        self._refuse_if_signing_in()
+        offline_301.reach_offline_menus(self, 1)
         # The client hosts a local LOOP lobby on the staged map (offline: local provider only)
         self.server.command(1, 'host', map=config.map_file.name, folder=config.map_folder,
                             directory=str(config.maps), gameName=self.game_name,
@@ -310,6 +310,18 @@ class Session:
         self._wait(lambda: self.beat(0) is not None, timeout, 'the solo game and the library to come up')
         self.log(f'game {self.game_name} is on (one client, offline LOOP, driven through the library file channel)')
         self.save()
+
+    def _refuse_if_signing_in(self):
+        """Stop, never interact, if any client is on a Battle.net sign-in screen. The harness must
+        never type credentials or click into a sign-in (3.0.1 has no offline menus yet — FACT
+        #11124); if one is on screen it is a hard stop, not something to drive through. LOGIN_DOORS
+        is the reported sign-in screen (it comes first, before the AUTHENTICATION_OVERLAY)."""
+        showing = self._screens() & offline_301.SIGN_IN_SCREENS
+        if showing:
+            raise RuntimeError(
+                f'a Battle.net sign-in is on screen ({", ".join(sorted(showing))}): the harness will '
+                'not type credentials or click into it. 3.0.1 has no offline menus yet (FACT #11124); '
+                'stopping.')
 
     def _screens(self):
         """The menu screen each client's page last reported."""

@@ -2,10 +2,13 @@
 Joining clients to the host on Warcraft III 3.0.1, which has no LAN provider: each client selects
 its LOOP provider, and harness/loop_listing.py lists the host's game in it (see that file).
 
-UNTESTED / build-specific: the LOOP listing addresses (loop_listing.py) are for 3.0.1.24342 (Oct 7,
-since rolled back). They must be re-derived for the live 3.0.1.24371 before this path can run — the
-session dispatch refuses a 3.0.1 build whose UUID is not one loop_listing supports. PRODUCT and
-PROTOCOL_VERSION below are also to be re-checked on 24371.
+SUPERSEDED as a standalone path: listing alone can NEVER join, because LOOP's NetConnect is
+in-process only (wc3-re FACT #11097). The AddOrUpdateGame listing (loop_listing.py) is step (b) of
+Method A, which also relinks the provider's vtable +0x80 to the 3.0.0 LTCP NetConnect bytes
+(addresses in wc3-re/scripts/loop_lan_sites.py). Method A is driven from offline_301.method_a_join;
+`host_gameinfo` here still supplies the host's GameInfo for it. UNTESTED / build-specific: the Oct-9
+addresses are for 3.0.1.24342 (rolled back) and must be re-derived for 24371; PRODUCT and
+PROTOCOL_VERSION are also to be re-checked there.
 """
 import socket
 import subprocess
