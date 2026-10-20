@@ -116,6 +116,9 @@ class Session:
         self.started_server = False
         self.started_activator = False
         self.client_pids = []
+        # Method A (3.0.1) leaves one lldb attached per client, holding the auto-sign-in for the whole
+        # game: (proc, detach-signal-path) pairs that stop() releases and reaps.
+        self.methoda_holds = []
         # Every game this session started, from the moment it started: stop() kills them all,
         # also one that never checked in
         self.launched = []
@@ -176,7 +179,9 @@ class Session:
             # the local provider works from the login screen as it is. Not in the solo 3.0.1 mode
             # either: PlayOffline starts a sign-in on 3.0.1 (PROCEDURE #10842), and the client is
             # left on the login screen so _play_solo can drive InitializeLocalNetProvider from there.
-            if not config.windows_build and not self.solo:
+            # PlayOffline is the 3.0.0 macOS offline path; on 3.0.1 it starts a Battle.net sign-in
+            # (the login screen is where Method A joins from), so it is not sent there.
+            if not config.windows_build and not self.solo and config.build_line != '3.0.1':
                 self.server.command(index + 1, 'raw', message='PlayOffline', payload={})
             self.client_pids.append(self._client_pid(index + 1))
         self.log(f'{config.clients} client(s) up, offline')
@@ -254,15 +259,16 @@ class Session:
                 self.server.command(number, 'lanjoin', gameName=self.game_name, keepProvider=False)
                 continue
             if lan == '3.0.1':
-                # 3.0.1 has no LAN provider: each client reaches offline menus (pluggable, pending the
-                # local override — FACT #11124), selects its LOOP provider, is given the LAN join by
-                # Method A (per-client lldb, FACT #11097), then joins. No InitializeNetProvider — it
-                # starts a Battle.net sign-in. (The launch guard already refuses 3.0.1 until ready.)
-                self._refuse_if_signing_in()
-                offline_301.reach_offline_menus(self, number)
+                # 3.0.1 has no LAN provider. Method A joins from the LOGIN SCREEN — that is its inject
+                # point, not a failure, so there is no _refuse_if_signing_in here (it would refuse
+                # LOGIN_DOORS). With 0 saved accounts the auto-sign-in (FACT #11124) can never complete,
+                # and the sustained lldb attach holds it until the client is seated. Create the LOOP
+                # provider, raise its game-list capacity (SendGameListing), then inject the TCP shim +
+                # list the host (AddOrUpdateGame) + join by id, all in one attach. No
+                # InitializeNetProvider/PlayOffline — they start a sign-in.
                 self.server.command(number, 'raw', message='InitializeLocalNetProvider', payload={})
+                self.server.command(number, 'raw', message='SendGameListing', payload={})
                 offline_301.method_a_join(self, number, self.client_pids[number - 1], loop.host_gameinfo())
-                self.server.command(number, 'lanjoin', gameName=self.game_name, keepProvider=True)
                 continue
             if lan != '3.0.0':
                 raise TestFailed(f'unknown macOS game build {config.build_version!r}: no known LAN path '
@@ -398,6 +404,23 @@ class Session:
     def stop(self):
         self._collect()
         self._stop_host()
+        # Release the Method A lldb holds (detach cleanly) before killing the clients they hold.
+        for proc, detach in self.methoda_holds:
+            try:
+                detach.write_text('go')
+            except OSError:
+                pass
+        for proc, detach in self.methoda_holds:
+            try:
+                proc.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+        # lldb pids survive the launching process (start_new_session), so a resumed `slop down` kills
+        # them by pid too (it has no Popen objects, only what save() recorded).
+        for lldb_pid in set(getattr(self, 'methoda_pids', [])):
+            subprocess.run(['kill', '-9', str(lldb_pid)], capture_output=True)
+        self.methoda_holds = []
+        self.methoda_pids = []
         for pid in set(self.client_pids) | set(self.launched):
             subprocess.run(['kill', '-9', str(pid)], capture_output=True)
         if self.started_activator:
@@ -414,7 +437,8 @@ class Session:
         state = dict(name=self.name, game_name=self.game_name, artifacts=str(self.artifacts), host_pid=self.host_pid,
                      client_pids=self.client_pids, started_server=self.started_server, library=self.library,
                      seat=self.seat, client_slots=self.client_slots, launched=self.launched,
-                     started_activator=self.started_activator)
+                     started_activator=self.started_activator,
+                     methoda_pids=[proc.pid for proc, _ in self.methoda_holds])
         STATE.parent.mkdir(parents=True, exist_ok=True)
         STATE.write_text(json.dumps(dict(state, config=str(self.config.path)), indent=1))
         self.saved = True
@@ -433,6 +457,7 @@ class Session:
         session.client_slots = state.get('client_slots', [])
         session.launched = state.get('launched', [])
         session.started_activator = state.get('started_activator', False)
+        session.methoda_pids = state.get('methoda_pids', [])
         session.saved = True
         return session
 

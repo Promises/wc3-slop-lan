@@ -16,24 +16,38 @@ Two steps are left pluggable here for wc3-re to fill:
 Flip READY to True and implement reach_offline_menus once the override is confirmed.
 """
 
-# The 3.0.1 local-offline override exists and is implemented below. False blocks every 3.0.1 launch.
+# The one-client SOLO offline mode (3.0.1) still needs a local-offline override that is not found
+# yet (reach_offline_menus below); False keeps that one mode from launching. The TWO-client Method A
+# path does NOT need it — it joins from the login screen with lldb holding the sign-in — so it is
+# allowed regardless (see launch_blocked_reason).
 READY = False
 
 # Screens/overlays that mean a Battle.net sign-in is on screen. The harness must NEVER type
 # credentials or click into one of these; if one appears it stops and says so.
 SIGN_IN_SCREENS = frozenset({'LOGIN_DOORS', 'AUTHENTICATION_OVERLAY'})
 
+# The 24371 Method A driver (lldb), and how long lldb holds the sign-in after injecting — it must
+# outlast a whole game (session.stop() releases it sooner), so this is just a backstop.
+LLDB_DRIVER = 'diagnostics/loop_listing_301.py'
+HOLD_TIMEOUT = 3600
+# How long to wait for the inject to finish (the `ready` file). find_loop's heap scan for the LOOP
+# provider is slow (~40 s on a live client), and the provider-creation retry can run it twice, so
+# this must comfortably exceed a double scan plus the AddOrUpdateGame call.
+READY_TIMEOUT = 300
+
 
 def launch_blocked_reason(config):
-    """Why the harness refuses to launch this build (None = fine to launch). On 3.0.1 without the
-    confirmed local-offline override, launching would auto-sign-in (FACT #11124), so it refuses."""
+    """Why the harness refuses to launch this build (None = fine to launch). The only 3.0.1 mode
+    still blocked is the ONE-client solo offline mode: it needs a local-offline override that is not
+    found yet (FACT #11124). The two-client Method A path joins from the login screen with lldb
+    holding the auto-sign-in, so it is fine to launch."""
     if config.windows_build:
         return None  # Windows (XPS) is Phase 3; its 3.0.1 offline handling is separate
-    if config.build_line == '3.0.1' and not READY:
-        return (f'Warcraft III {config.build_version} signs in to Battle.net by itself ~11 s after '
-                f'launch (FeatureFlags enableOfflineMode=false, wc3-re FACT #11124), and no local '
-                f'offline override is wired yet — so the harness will not launch a client that would '
-                f'sign in. Pending wc3-re\'s local-offline override; this is not a bug to work around.')
+    if config.build_line == '3.0.1' and config.clients == 1 and not READY:
+        return (f'Warcraft III {config.build_version} one-client offline mode is not wired: the client '
+                f'signs in to Battle.net by itself ~11 s after launch (FeatureFlags enableOfflineMode='
+                f'false, wc3-re FACT #11124) and no local offline override is found yet. The two-client '
+                f'Method A path (clients=2) does not need it. Pending wc3-re\'s local-offline override.')
     return None
 
 
@@ -53,16 +67,85 @@ def reach_offline_menus(session, number):
 
 
 def method_a_join(session, number, pid, gameinfo):
-    """PLUGGABLE (wc3-re): the per-client two-client LAN join on 3.0.1 — Method A (FACT #11097).
-    Runs AFTER InitializeLocalNetProvider and BEFORE the join. One lldb attach per client:
-      (a) get the provider at service slot 0xe,
-      (b) AddOrUpdateGame for the host's game (the Oct-9 listing — necessary but NOT sufficient:
-          LOOP's NetConnect is in-process only, so listing alone can never join),
-      (c) give this provider a vtable copy whose +0x80 points to the 3.0.0 LTCP NetConnect bytes,
-          relinked to 24371's parser and TCP connect.
-    Addresses come from wc3-re/scripts/loop_lan_sites.py. Open risk: a client's own NetListen is
-    in-process, so links TO a client fail — slop's host relaying has to cover that."""
-    raise NotImplementedError(
-        'two-client Method A join on 3.0.1 is not wired yet (wc3-re FACT #11097): it needs '
-        'wc3-re/scripts/loop_lan_sites.py (provider slot 0xe, AddOrUpdateGame, the LTCP NetConnect '
-        'vtable relink for 24371). Listing alone (Oct-9 loop_listing.py) can never join.')
+    """The per-client two-client LAN join on 3.0.1 — Method A — driven through ONE sustained lldb
+    attach (diagnostics/loop_listing_301.py, the pipeline proven live 2026-10-20). Runs after the
+    webui InitializeLocalNetProvider + SendGameListing for this client.
+
+    Steps (all inside the one attach): find the LOOP provider; install the TCP shim and swap the
+    standalone provider's NetConnect (vtable+0x80) to it; call AddOrUpdateGame to list the host as
+    gameId 1 — W3C ground-truth recipe: the host address rides in the name/game keys (&sockaddr_in),
+    the infoStruct leaves +0x12c/+0x144 = 0, name strings empty. Then, instead of detaching (which
+    would release the ~11 s Battle.net auto-sign-in and drop the client — FACT #11124, the old ~6 s
+    LeaveLost), it CONTINUES the process and holds the attach; the harness drives JoinGame{gameId:1}
+    (join by id — the UI GameList stays empty on 3.0.1, so lanjoin's name match never fires), waits
+    for the host to seat the client, then touches the detach signal so lldb lets go once seated.
+
+    Coordination is two signal files under the run's artifacts: loop_listing_301 touches `ready` once
+    the inject + listing are done and the process is continued (so it is safe to send JoinGame), and
+    waits for `detach` before detaching. lldb is left ATTACHED for the whole game (registered in
+    session.methoda_holds); session.stop() touches `detach` to let it go. There is no attach deadline:
+    with 0 saved accounts the auto-sign-in can never complete, so a client sits at LOGIN_DOORS until it
+    joins (probe 2026-10-20: LOGIN_DOORS held for 45 s). The attach must simply outlast the join and
+    lobby, because DETACHING while the client is in the lobby releases the sign-in and drops it (the
+    ~6 s LeaveLost)."""
+    import os
+    import subprocess
+    import time
+    from .config import REPO
+
+    driver = REPO / LLDB_DRIVER
+    if not driver.is_file():
+        raise RuntimeError(f'no Method A lldb driver at {driver}')
+    ready = session.artifacts / f'methoda-ready-{number}'
+    detach = session.artifacts / f'methoda-detach-{number}'
+    for marker in (ready, detach):
+        marker.unlink(missing_ok=True)
+    log = session.artifacts / f'methoda-{number}.log'
+
+    # One sustained lldb attach, LEFT RUNNING for the whole game: it injects the TCP shim + lists the
+    # host (AddOrUpdateGame), touches `ready`, then continues the process and holds the attach (which
+    # holds the auto-sign-in). It is NOT detached after the join — detaching while the client is in the
+    # lobby releases the sign-in and drops the client (the ~6 s LeaveLost). It is registered in
+    # session.methoda_holds; session.stop() touches `detach` and reaps it. lldb output -> the log file
+    # (not a pipe), so the long-lived process never blocks on a full stdout pipe.
+    script = (f"script loop_listing_301.run(lldb.debugger, {gameinfo.hex()!r}, join=True, "
+              f"ready_signal={str(ready)!r}, hold_signal={str(detach)!r}, hold_timeout={HOLD_TIMEOUT})")
+    proc = subprocess.Popen(
+        ['lldb', '--batch', '-p', str(pid), '-o', f'command script import {driver}', '-o', script],
+        stdout=open(log, 'w'), stderr=subprocess.STDOUT, start_new_session=True)
+    session.methoda_holds.append((proc, detach))
+
+    def fail(reason):
+        detach.write_text('go')  # let lldb detach/exit rather than leave it attached on a failure
+        try:
+            proc.wait(timeout=20)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+        tail = ' | '.join(l for l in log.read_text(errors='replace').splitlines() if l.strip())[-600:]
+        raise RuntimeError(f'{reason} (client {number}; see {log}): {tail}')
+
+    # Wait for the inject to finish (the `ready` file), or for lldb to die first (inject failed).
+    end = time.time() + READY_TIMEOUT
+    while time.time() < end and not ready.exists() and proc.poll() is None:
+        time.sleep(0.5)
+    if not ready.exists():
+        fail('Method A inject failed')
+
+    # Injected and held. Drive the join by game id (the UI GameList stays empty on 3.0.1, so join by
+    # id — what AddOrUpdateGame listed as gameId 1 — not by name as `lanjoin` would).
+    session.server.command(number, 'raw', message='JoinGame', payload={'gameId': 1, 'password': ''})
+
+    # Confirm the host seated this client — the host's own log is ground truth. lldb stays ATTACHED and
+    # holding (do NOT detach here); session.stop() releases it at the end of the game.
+    host_log = session.artifacts / 'host.log'
+    end = time.time() + 75
+    while time.time() < end:
+        try:
+            if 'joined as player' in host_log.read_text(errors='replace'):
+                return
+        except OSError:
+            pass
+        if proc.poll() is not None:  # lldb died -> the hold is lost, the join cannot hold
+            break
+        time.sleep(1)
+    fail('Method A: client did not join the host within 75 s')
