@@ -10,7 +10,7 @@
              connection of our own is accepted but never receives a reply. -->
         <script>
             // The harness writes its server's address here when it installs the page
-            window.slop = {server: 'http://127.0.0.1:8777', socket: null, sent: [], trace: false, quiet: true, room: 400};
+            window.slop = {server: 'http://127.0.0.1:8777', socket: null, sent: [], trace: false, quiet: true, room: 400, autostart: true, started: false};
             (function () {
                 var Native = window.WebSocket;
                 function Wrapped(url, protocols) {
@@ -49,6 +49,19 @@
                                 if (!hidden(parsed.messageType)) {
                                     record('<- ' + parsed.messageType + ' '
                                         + JSON.stringify(parsed.payload || {}).slice(0, window.slop.room));
+                                }
+                                // A custom loading screen (Maul has one) holds Reforged at "press
+                                // any key to continue" once the map has loaded: the glue UI only
+                                // sends LoadingScreenGameStart on that keypress. Unattended, no key
+                                // ever comes and the client sits on the load screen forever. Send it
+                                // ourselves the moment loading completes - exactly what the keypress
+                                // does - so a headless run advances into the game. The host still
+                                // waits for every client's GameLoadedSelf before play begins.
+                                if (window.slop.autostart && !window.slop.started
+                                        && parsed.messageType === 'MapLoadComplete') {
+                                    window.slop.started = true;
+                                    record('-> LoadingScreenGameStart {} (auto)');
+                                    nativeSend(JSON.stringify({message: 'LoadingScreenGameStart', payload: {}}));
                                 }
                             } catch (error) { /* frames we cannot read are not ours */ }
                         });
