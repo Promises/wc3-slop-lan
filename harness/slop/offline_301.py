@@ -66,10 +66,15 @@ def reach_offline_menus(session, number):
         'this before a client was started.')
 
 
-def method_a_join(session, number, pid, gameinfo):
+def method_a_join(session, number, pid, gameinfo, ip='127.0.0.1', port=None):
     """The per-client two-client LAN join on 3.0.1 — Method A — driven through ONE sustained lldb
     attach (diagnostics/loop_listing_301.py, the pipeline proven live 2026-10-20). Runs after the
     webui InitializeLocalNetProvider + SendGameListing for this client.
+
+    `ip`/`port` are the host the injected TCP shim dials (the address that rides in the
+    AddOrUpdateGame name/game keys). They default to the local host (127.0.0.1, port from the
+    GameInfo) for a same-machine join; a CROSS-MACHINE client passes the remote host's LAN IP (and,
+    when it cannot run host_gameinfo against that host, its game port) so the shim dials the other box.
 
     Steps (all inside the one attach): find the LOOP provider; install the TCP shim and swap the
     standalone provider's NetConnect (vtable+0x80) to it; call AddOrUpdateGame to list the host as
@@ -108,8 +113,9 @@ def method_a_join(session, number, pid, gameinfo):
     # lobby releases the sign-in and drops the client (the ~6 s LeaveLost). It is registered in
     # session.methoda_holds; session.stop() touches `detach` and reaps it. lldb output -> the log file
     # (not a pipe), so the long-lived process never blocks on a full stdout pipe.
-    script = (f"script loop_listing_301.run(lldb.debugger, {gameinfo.hex()!r}, join=True, "
-              f"ready_signal={str(ready)!r}, hold_signal={str(detach)!r}, hold_timeout={HOLD_TIMEOUT})")
+    script = (f"script loop_listing_301.run(lldb.debugger, {gameinfo.hex()!r}, ip={ip!r}, port={port!r}, "
+              f"join=True, ready_signal={str(ready)!r}, hold_signal={str(detach)!r}, "
+              f"hold_timeout={HOLD_TIMEOUT})")
     proc = subprocess.Popen(
         ['lldb', '--batch', '-p', str(pid), '-o', f'command script import {driver}', '-o', script],
         stdout=open(log, 'w'), stderr=subprocess.STDOUT, start_new_session=True)
@@ -135,17 +141,28 @@ def method_a_join(session, number, pid, gameinfo):
     # id — what AddOrUpdateGame listed as gameId 1 — not by name as `lanjoin` would).
     session.server.command(number, 'raw', message='JoinGame', payload={'gameId': 1, 'password': ''})
 
-    # Confirm the host seated this client — the host's own log is ground truth. lldb stays ATTACHED and
-    # holding (do NOT detach here); session.stop() releases it at the end of the game.
+    # Confirm the host seated this client — the host's own log is ground truth.
     host_log = session.artifacts / 'host.log'
     end = time.time() + 75
     while time.time() < end:
         try:
             if 'joined as player' in host_log.read_text(errors='replace'):
+                # DETACH-AFTER-JOIN (the 3.0.0-activator pattern): lldb was only needed for the inject.
+                # The persistent hold is what throttled the client (Rosetta+debugserver starve a big
+                # map's load). We attach LATE — well after the ~11 s auto-sign-in has already fired and
+                # failed (0 accounts) — so there is no frozen-pending sign-in to resume, and detaching
+                # here lets the client load + play UN-THROTTLED. If a retrying sign-in still pulls it out
+                # (LeaveLost), fall back to the hold / a sign-in suppression.
+                detach.write_text('go')
+                try:
+                    proc.wait(timeout=20)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                session.methoda_holds = [(p, d) for (p, d) in session.methoda_holds if p is not proc]
                 return
         except OSError:
             pass
-        if proc.poll() is not None:  # lldb died -> the hold is lost, the join cannot hold
+        if proc.poll() is not None:  # lldb died before the join
             break
         time.sleep(1)
     fail('Method A: client did not join the host within 75 s')
