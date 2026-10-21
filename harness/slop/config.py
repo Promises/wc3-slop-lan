@@ -67,6 +67,23 @@ class Config:
     launcher: list = field(default_factory=list)
     server: str = ''
     activator: pathlib.Path | None = None
+    # Cross-machine desync runs (set at runtime by the orchestration, NOT from slop.toml — the map
+    # config is machine-agnostic). `local_clients` is how many of the `clients` players are launched on
+    # THIS machine (the first n_local indices); the rest join from another machine, so this Session
+    # hosts and seats them but does not launch them, and their trace folder (data_for) is a local mirror
+    # synced from that machine. On the JOINING machine instead, `remote_host` is the LAN IP of the host
+    # to dial, with its game `remote_port` and `remote_gameinfo` (hex) supplied out-of-band because
+    # host_gameinfo's LAN search cannot reach another box.
+    local_clients: int | None = None
+    remote_host: str | None = None
+    remote_port: int | None = None
+    remote_gameinfo: str | None = None
+
+    @property
+    def n_local(self):
+        """How many clients are launched on this machine (all of them unless a cross-machine run set
+        local_clients). The local clients are the first n_local indices; the rest are remote."""
+        return self.clients if self.local_clients is None else self.local_clients
 
     @property
     def root(self):

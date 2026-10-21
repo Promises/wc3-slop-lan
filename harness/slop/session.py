@@ -163,7 +163,7 @@ class Session:
         else:
             webui.install_page(config.webui_dir, config.server)
         self.server.reset()
-        for index in range(config.clients):
+        for index in range(config.n_local):
             home = config.home_for(index)
             home.mkdir(parents=True, exist_ok=True)
             env = dict(os.environ) if config.windows_build else dict(os.environ, HOME=str(home), CFFIXED_USER_HOME=str(home))
@@ -184,7 +184,8 @@ class Session:
             if not config.windows_build and not self.solo and config.build_line != '3.0.1':
                 self.server.command(index + 1, 'raw', message='PlayOffline', payload={})
             self.client_pids.append(self._client_pid(index + 1))
-        self.log(f'{config.clients} client(s) up, offline')
+        remote = config.clients - config.n_local
+        self.log(f'{config.n_local} client(s) up, offline' + (f' ({remote} joining from another machine)' if remote else ''))
         self._play(timeout)
         return self
 
@@ -253,7 +254,9 @@ class Session:
         # switch; macOS 3.0.1 -> LOOP-as-LAN (3.0.1 removed the LAN provider). `lan` is None on the
         # Windows build (its version is handled by slop-activator, not read here).
         lan = None if config.windows_build else config.build_line
-        for number in range(1, config.clients + 1):
+        # Only the clients launched on this machine are joined here; any remote client (a cross-machine
+        # run, n_local < clients) joins the host from its own machine and is seated the same way.
+        for number in range(1, config.n_local + 1):
             if config.windows_build:
                 # slop-activator switches the provider the join rebuilds to TCPN; the bridge waits for it
                 self.server.command(number, 'lanjoin', gameName=self.game_name, keepProvider=False)
@@ -282,7 +285,9 @@ class Session:
         self._wait(lambda: self.control('status').startswith('Playing'), timeout, 'the game to start')
         self.client_slots = sorted(int(pid) - 1 for pid in re.findall(r'\| p(\d+) ', self.control('status')))
         if self.library:
-            self._wait(lambda: all(self.beat(i) for i in range(config.clients)), 30,
+            # 120 s, not 30: a cross-machine client's trace reaches this machine only through the
+            # mirror sync, so its first heartbeat lands a sync-round later than a local client's.
+            self._wait(lambda: all(self.beat(i) for i in range(config.clients)), 120,
                        "the library's first heartbeat on every client")
         self.log(f'game {self.game_name} is on ({"active host, seat " + str(self.seat) if self.seat is not None else "hidden host"}'
                  f'{", library in" if self.library else ", no library"})')
