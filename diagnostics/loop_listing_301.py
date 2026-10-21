@@ -16,6 +16,7 @@ also wire the join target.
 
 Run inside lldb attached to the game:  loop_listing_301.run(debugger, gameinfo_hex[, ip, port, shim_vtable])
 """
+import os
 import struct
 import time
 
@@ -27,8 +28,13 @@ LOOP_VTABLE = 0x102249910
 ADD_OR_UPDATE_GAME = 0x101113b70
 # For the TCP shim (install so the join's NetConnect dials the slop host). From loop_lan_mac.py.
 PARSE_ADDR, TCP_CONNECT = 0x101b41490, 0x101b407d0
-LTCP_ARCHIVE = ("/Users/henningberge/Archives/WarcraftIII-3.0.0.24268/"
-                "Warcraft III/_retail_/x86_64/Warcraft III.app/Contents/MacOS/Warcraft III")
+# The 3.0.0 macOS binary the TCP shim's NetConnect bytes come from (SHIM_OFF/SHIM_LEN below). Not on
+# every machine (the M1 only has its 3.0.0 archive as the game, now replaced), so it is overridable
+# with WC3_300_MACOS; the default is the main Mac's archive.
+LTCP_ARCHIVE = os.environ.get(
+    "WC3_300_MACOS",
+    "/Users/henningberge/Archives/WarcraftIII-3.0.0.24268/"
+    "Warcraft III/_retail_/x86_64/Warcraft III.app/Contents/MacOS/Warcraft III")
 SHIM_OFF, SHIM_LEN, CALL_PARSE, CALL_TCP = 0x112d460, 0x50, 0x22, 0x39
 SLOTS, NETCONNECT_SLOT = 0x34, 0x10
 PRODUCT_OFFSET, VERSION_OFFSET = 0x28, 0x2c
