@@ -74,16 +74,23 @@ def join(config: Config, host_ip, host_port, gameinfo_hex, artifacts, log=print,
     server.command(1, 'raw', message='SendGameListing', payload={})
     pid = _client_pid(server, 1)
 
-    # Confirm seating locally: this machine has no host.log, and detach-after-join is safe once the
-    # ~11 s auto-sign-in has failed (0 accounts) — long past by now (launch + check-in + the ~45 s
-    # inject). So let JoinGame settle a short while, then detach. `seated` latches on its first call,
-    # which method_a_join makes just after it sends JoinGame.
-    started = []
+    # Detach the INSTANT the host seats this client (its own webui reports a lobby), NOT after a fixed
+    # settle. Lingering attached+holding through the post-join window is what gets a client yanked by
+    # the auto-sign-in: in a cross-machine LAN, red (detached on seating) survived a 97 s lobby while
+    # blue (held ~15 s) was pulled to LOGIN_DOORS 3 s after joining — and single-machine clients, which
+    # detach on seating via method_a_join's host.log check, always stayed. This machine has no host.log,
+    # so seating is read from the page: GameLobbySetup populates state.lobby. `settle` is only a fallback
+    # so a join whose lobby never shows still detaches rather than holding forever.
+    fallback = [None]
     def seated():
-        if not started:
-            started.append(time.time())
-            return False
-        return time.time() - started[0] >= settle
+        if fallback[0] is None:
+            fallback[0] = time.time() + settle
+        try:
+            if any((e.get('state') or {}).get('lobby') for e in server.instances().values()):
+                return True
+        except Exception:
+            pass
+        return time.time() >= fallback[0]
 
     ctx = types.SimpleNamespace(artifacts=artifacts, server=server, methoda_holds=[])
     offline_301.method_a_join(ctx, 1, pid, bytes.fromhex(gameinfo_hex), ip=host_ip, port=host_port,
