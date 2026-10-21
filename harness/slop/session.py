@@ -124,6 +124,9 @@ class Session:
         self.launched = []
         self.host_pid = None
         self.library = False
+        # Soak (debug): keep the game up even if a client never beats, so a parked/unfocused client
+        # can be inspected (the focus-pause RE). Set by start(soak=True) / `slop up --soak`.
+        self.soak = False
         self.seat = None
         self.host_log = None
         self.saved = False
@@ -140,9 +143,10 @@ class Session:
     def staged_map(self):
         return self.config.maps / self.config.map_folder / self.config.map_file.name
 
-    def start(self, timeout=240):
+    def start(self, timeout=240, soak=False):
         """Launches the clients and plays the first game on them."""
         config = self.config
+        self.soak = soak
         running = subprocess.run(['pgrep', '-f', re.escape(str(config.game))], capture_output=True, text=True).stdout.split()
         if running:
             raise RuntimeError(f'Warcraft III is already running (pid {", ".join(running)}): close it, '
@@ -284,9 +288,11 @@ class Session:
             self.server.command(number, 'lanjoin', gameName=self.game_name, keepProvider=True)
         self._wait(lambda: self.control('status').startswith('Playing'), timeout, 'the game to start')
         self.client_slots = sorted(int(pid) - 1 for pid in re.findall(r'\| p(\d+) ', self.control('status')))
-        if self.library:
+        if self.library and not self.soak:
             # 120 s, not 30: a cross-machine client's trace reaches this machine only through the
             # mirror sync, so its first heartbeat lands a sync-round later than a local client's.
+            # Skipped under soak: we deliberately keep a game up with a parked (never-beating) client
+            # so it can be inspected live (the focus-pause RE) instead of being torn down at the gate.
             self._wait(lambda: all(self.beat(i) for i in range(config.clients)), 120,
                        "the library's first heartbeat on every client")
         self.log(f'game {self.game_name} is on ({"active host, seat " + str(self.seat) if self.seat is not None else "hidden host"}'

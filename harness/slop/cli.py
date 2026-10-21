@@ -82,6 +82,9 @@ def main(argv=None):
         sub.add_argument('map', nargs='?', help='a folder under maps/ (default: configuration.toml\'s map)')
         if name in ('up', 'test'):
             sub.add_argument('--build', action='store_true', help="run the map's map.build first")
+        if name == 'up':
+            sub.add_argument('--soak', action='store_true',
+                             help='keep the game up even if a client never beats (debug/inspection)')
         if name == 'test':
             sub.add_argument('--fresh', action='store_true', help='launch the clients again for every test')
             sub.add_argument('--only', action='append', default=[], metavar='NAME', help='run only this test')
@@ -127,7 +130,7 @@ def main(argv=None):
         if args.command == 'up':
             session = Session(config, 'up')
             try:
-                session.start()
+                session.start(soak=args.soak)
             except BaseException:
                 session.stop()
                 raise
