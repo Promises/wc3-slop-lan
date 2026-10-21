@@ -66,7 +66,7 @@ def reach_offline_menus(session, number):
         'this before a client was started.')
 
 
-def method_a_join(session, number, pid, gameinfo, ip='127.0.0.1', port=None):
+def method_a_join(session, number, pid, gameinfo, ip='127.0.0.1', port=None, confirm_seated=None):
     """The per-client two-client LAN join on 3.0.1 — Method A — driven through ONE sustained lldb
     attach (diagnostics/loop_listing_301.py, the pipeline proven live 2026-10-20). Runs after the
     webui InitializeLocalNetProvider + SendGameListing for this client.
@@ -141,27 +141,32 @@ def method_a_join(session, number, pid, gameinfo, ip='127.0.0.1', port=None):
     # id — what AddOrUpdateGame listed as gameId 1 — not by name as `lanjoin` would).
     session.server.command(number, 'raw', message='JoinGame', payload={'gameId': 1, 'password': ''})
 
-    # Confirm the host seated this client — the host's own log is ground truth.
-    host_log = session.artifacts / 'host.log'
+    # Confirm the client is seated, then detach. On the hosting machine the host's own log is ground
+    # truth ('joined as player'); a CROSS-MACHINE joiner has no host.log here, so it passes its own
+    # confirm_seated (detach-after-join is safe once the auto-sign-in has already failed, which is
+    # time-based, not seating-based — see below).
+    def host_log_seated():
+        try:
+            return 'joined as player' in (session.artifacts / 'host.log').read_text(errors='replace')
+        except OSError:
+            return False
+    seated = confirm_seated or host_log_seated
     end = time.time() + 75
     while time.time() < end:
-        try:
-            if 'joined as player' in host_log.read_text(errors='replace'):
-                # DETACH-AFTER-JOIN (the 3.0.0-activator pattern): lldb was only needed for the inject.
-                # The persistent hold is what throttled the client (Rosetta+debugserver starve a big
-                # map's load). We attach LATE — well after the ~11 s auto-sign-in has already fired and
-                # failed (0 accounts) — so there is no frozen-pending sign-in to resume, and detaching
-                # here lets the client load + play UN-THROTTLED. If a retrying sign-in still pulls it out
-                # (LeaveLost), fall back to the hold / a sign-in suppression.
-                detach.write_text('go')
-                try:
-                    proc.wait(timeout=20)
-                except subprocess.TimeoutExpired:
-                    proc.kill()
-                session.methoda_holds = [(p, d) for (p, d) in session.methoda_holds if p is not proc]
-                return
-        except OSError:
-            pass
+        if seated():
+            # DETACH-AFTER-JOIN (the 3.0.0-activator pattern): lldb was only needed for the inject.
+            # The persistent hold is what throttled the client (Rosetta+debugserver starve a big
+            # map's load). We attach LATE — well after the ~11 s auto-sign-in has already fired and
+            # failed (0 accounts) — so there is no frozen-pending sign-in to resume, and detaching
+            # here lets the client load + play UN-THROTTLED. If a retrying sign-in still pulls it out
+            # (LeaveLost), fall back to the hold / a sign-in suppression.
+            detach.write_text('go')
+            try:
+                proc.wait(timeout=20)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+            session.methoda_holds = [(p, d) for (p, d) in session.methoda_holds if p is not proc]
+            return
         if proc.poll() is not None:  # lldb died before the join
             break
         time.sleep(1)
