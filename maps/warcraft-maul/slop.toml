@@ -14,9 +14,12 @@ build = "npm run build:dev"
 build_dir = "${WC3_MAUL:-../../../wc3-ts-template}"
 
 [host]
-mode = "active"
-# Peach: the map keeps the seat out of the game (it skips Slop.seat when it seats defenders)
-seat = 17
+# Hidden host: a dumb relay that takes no slot. The desync test is judged ONLY by comparing the two
+# game clients' library traces (check_in_step) — the host's own checksum is not trusted — so the host
+# need not be a player. This also avoids the active-host seat's load-complete handshake (which stalls
+# over the 3.0.1 Method-A shim). Commands fall back to the library's file channel with no host seat.
+mode = "hidden"
+# seat = 17  # only used in active mode
 
 [clients]
 count = 2
