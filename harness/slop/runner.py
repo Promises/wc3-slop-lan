@@ -48,12 +48,21 @@ def _game_for(config, name, session, reuse, log):
             quiet(f'could not reuse the clients ({str(problem).splitlines()[0]}); starting over')
     if session is not None:
         session.stop()
-    fresh = Session(config, name, log=quiet)
-    try:
-        return fresh.start()
-    except BaseException:
-        fresh.stop()
-        raise
+    for attempt in (1, 2):
+        fresh = Session(config, name, log=quiet)
+        try:
+            return fresh.start(timeout=900)
+        except Exception:
+            fresh.stop()
+            # The lldb guarding a client at game start fails now and then under Rosetta (3.0.1
+            # Method A); that is no fault of the map, so such a start gets one more go
+            if attempt == 1 and fresh.guard_failed():
+                quiet('the game-start guard failed a client; starting over once')
+                continue
+            raise
+        except BaseException:
+            fresh.stop()
+            raise
 
 
 def run(config: Config, wanted=(), log=print, reuse=True):

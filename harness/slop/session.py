@@ -434,6 +434,13 @@ class Session:
         self.methoda_holds = []
         self.methoda_pids = []
         clients = set(self.client_pids) | set(self.launched)
+        # A crashed lldb leaves its debugserver behind, still holding the client stopped - and a
+        # kill -9 waits for as long as it does, so the client would outlive every later start
+        for pid in clients:
+            parent = subprocess.run(['ps', '-o', 'ppid=', '-p', str(pid)], capture_output=True, text=True).stdout.strip()
+            command = parent and subprocess.run(['ps', '-o', 'comm=', '-p', parent], capture_output=True, text=True).stdout
+            if command and 'debugserver' in command:
+                subprocess.run(['kill', '-9', parent], capture_output=True)
         for pid in clients:
             subprocess.run(['kill', '-9', str(pid)], capture_output=True)
         # The game's browser and its helper processes (they run the webui page) outlive a killed
@@ -450,6 +457,16 @@ class Session:
         if self.saved:
             STATE.unlink(missing_ok=True)
         self.log(f'stopped; artifacts in {self.artifacts}')
+
+    # What a Method A guard log shows when the guard itself failed a client at game start: lldb
+    # crashed, the client died under it, or it found no game object to guard
+    GUARD_FAILURES = ('LLDB diagnostics', 'exited with status', 'no game object found')
+
+    def guard_failed(self):
+        """Whether the lldb guarding a client at game start failed it (Method A on 3.0.1, under
+        Rosetta): a game lost that way is no fault of the map."""
+        return any(failure in log.read_text(errors='replace')
+                   for log in self.artifacts.glob('methoda-*.log') for failure in self.GUARD_FAILURES)
 
     def _browser_dir(self):
         """The game's own BlizzardBrowser folder (macOS: next to Warcraft III.app), if there is one."""
