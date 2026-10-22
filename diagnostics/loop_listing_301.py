@@ -41,6 +41,28 @@ PRODUCT_OFFSET, VERSION_OFFSET = 0x28, 0x2c
 INFO_SIZE, NAME_SIZE, PASSWORD_SIZE, SETTINGS_SIZE = 0x178, 0x20, 0x10, 0x140
 EMBED_PROV_OFF, ADDR_OFF, GAMETYPE_OFF = 0x12c, 0x144, 0x170  # inside the infoStruct
 PING = 999
+# The game-start clock latch (wc3-re, live 2026-10-22). The game object is go = *(NET_GLOBAL+slide) +
+# 0x1100; go+0x2a74 is its game state and go+0x4870 its game clock (ms). The step function @0x10123a063
+# (r12 = go) only advances the clock in state 4 (running) or 5; state 5 takes one step and is then set
+# to 6 by one of two `mov dword [r12+0x2a74], 6` (12 bytes each), and a client left in 6 never advances
+# again — on one machine the second client latched there at game start (clock frozen at 25 ms, no Lua
+# beat). Writing 4 there instead makes it run from t0 with the other client.
+NET_GLOBAL, GAME_OBJECT = 0x102456fa8, 0x1100
+GAME_STATE, GAME_CLOCK, STATE_RUNNING = 0x2a74, 0x4870, 4
+STATE6_WRITES, STATE6_WRITE_LEN = (0x10123a1d7, 0x10123a3e6), 12
+GUARD_POLL = 2.0  # seconds between looks at a client that never hits the latch (it reached 4 itself)
+# Action routing (wc3-re, live 2026-10-22). go+0xc8e0 is the game's provider tag, and the turn flush in
+# the step function (0x101239daa) and the action-submit overflow flush (0x10123ef61) read it every
+# time: LOOP or NONE -> 0x101236710, which runs the turn's own actions locally; anything else -> the
+# network flush that sends them to the host as OutgoingAction. Left at LOOP, a LOOP-as-LAN client never
+# sends an action, so the clients never see each other's. Stamping TCPN (what W3C's networked games
+# carry) routes them to the host. The guard stamps it at the first of those reads, which only run once
+# the game is on (state >= 4) - so before the first action is flushed, and never in the lobby: the tag
+# also steers the lobby, and stamped there it can keep a client from finishing the lobby handshake.
+# Each read is `mov eax, dword [<go register> + 0xc8e0]`.
+PROVIDER_TAG, TAG_NETWORKED = 0xc8e0, 0x5443504e  # 'TCPN'
+TAG_READS = ((0x101239daa, 'r12'), (0x10123ef61, 'r15'))  # the turn flush, the submit overflow flush
+ROUTING_GRACE = 60.0  # seconds to wait for the first flush once the clock is handled, then give up
 
 
 def parse_gameinfo(packet):
@@ -147,15 +169,119 @@ def install_shim(process, slide, provider):
     return vt_copy
 
 
+class StartGuard:
+    """Holds a client through game start with software breakpoints (no code patch, and reliable under
+    Rosetta, where hardware watchpoints are not):
+      - the clock latch: on a state-6 write it stores STATE_RUNNING instead and steps past the write;
+        a client that reaches STATE_RUNNING by itself is seen by a periodic look;
+      - with force_networked, action routing: at the first in-game read of the provider tag it stamps
+        TCPN, so every turn flushes the client's own actions to the host.
+    Done once the clock is handled and, with force_networked, the tag was stamped (or no flush came
+    within ROUTING_GRACE)."""
+
+    def __init__(self, target, process, slide, force_networked=False):
+        self.process, self.slide, self.target = process, slide, target
+        self.force_networked = force_networked
+        create = lambda address: target.BreakpointCreateByAddress(address + slide)
+        self.breakpoints = [create(address) for address in STATE6_WRITES]
+        self.ids = {bp.GetID() for bp in self.breakpoints}
+        self.tag_reads = {}  # breakpoint id -> (breakpoint, register holding go)
+        if force_networked:
+            for address, register in TAG_READS:
+                bp = create(address)
+                self.breakpoints.append(bp)
+                self.tag_reads[bp.GetID()] = (bp, register)
+        self.hits = 0
+        self.clock_done = False
+        self.routed = False
+        self.clock_done_at = None
+        self.next_look = time.time() + GUARD_POLL
+
+    @property
+    def done(self):
+        if not self.clock_done:
+            return False
+        if not self.force_networked or self.routed:
+            return True
+        if time.time() - self.clock_done_at > ROUTING_GRACE:
+            print('START GUARD: no action flush came; the provider tag is left as it is', flush=True)
+            return True
+        return False
+
+    def _clock_handled(self):
+        if not self.clock_done:
+            self.clock_done, self.clock_done_at = True, time.time()
+
+    def service(self):
+        """Call often from the hold loop (async mode): handles a stop, or makes a periodic look."""
+        process = self.process
+        state = process.GetState()
+        if state == lldb.eStateStopped:
+            error = lldb.SBError()
+            for thread in process:
+                if thread.GetStopReason() != lldb.eStopReasonBreakpoint:
+                    continue
+                bp = thread.GetStopReasonDataAtIndex(0)
+                frame = thread.GetFrameAtIndex(0)
+                pc = frame.GetPC()
+                if bp in self.ids:
+                    game = frame.FindRegister('r12').GetValueAsUnsigned()
+                    process.WriteMemory(game + GAME_STATE, struct.pack('<I', STATE_RUNNING), error)
+                    frame.SetPC(pc + STATE6_WRITE_LEN)
+                    self.hits += 1
+                    self._clock_handled()
+                    print(f'START GUARD: state-6 latch at {pc - self.slide:#x} -> state {STATE_RUNNING} '
+                          f'({"ok" if error.Success() else error})', flush=True)
+                elif bp in self.tag_reads and not self.routed:
+                    game = frame.FindRegister(self.tag_reads[bp][1]).GetValueAsUnsigned()
+                    was = process.ReadMemory(game + PROVIDER_TAG, 4, error)[::-1].decode(errors='replace')
+                    process.WriteMemory(game + PROVIDER_TAG, struct.pack('<I', TAG_NETWORKED), error)
+                    for tag_bp, _ in self.tag_reads.values():
+                        tag_bp.SetEnabled(False)  # one stamp is enough: the tag stays
+                    self.routed = True
+                    print(f'START GUARD: first action flush at {pc - self.slide:#x}: provider tag {was} -> TCPN '
+                          f'({"ok" if error.Success() else error})', flush=True)
+            if not self.clock_done and self._running():
+                self._clock_handled()
+            process.Continue()
+            while process.GetState() == lldb.eStateStopped:
+                time.sleep(0.005)
+        elif state == lldb.eStateRunning and not self.clock_done and time.time() >= self.next_look:
+            self.next_look = time.time() + GUARD_POLL
+            process.Stop()  # the look itself happens on the stop, above
+
+    def _running(self):
+        error = lldb.SBError()
+        base = self.process.ReadPointerFromMemory(NET_GLOBAL + self.slide, error)
+        if not error.Success() or not base:
+            return False
+        game = base + GAME_OBJECT
+        state = self.process.ReadUnsignedFromMemory(game + GAME_STATE, 4, error)
+        clock = self.process.ReadUnsignedFromMemory(game + GAME_CLOCK, 4, error)
+        if error.Success() and state == STATE_RUNNING and clock > 0:
+            print(f'START GUARD: running on its own (state {state}, clock {clock} ms)', flush=True)
+            return True
+        return False
+
+    def disarm(self):
+        for bp in self.breakpoints:
+            self.target.BreakpointDelete(bp.GetID())
+
+
 def run(debugger, gameinfo_hex, ip='127.0.0.1', port=None, shim_vtable=None, join=False,
-        hold_signal=None, hold_timeout=120, ready_signal=None):
+        hold_signal=None, hold_timeout=120, ready_signal=None, start_guard=False,
+        force_networked=False):
     """Inject the TCP shim and list the host, then (when hold_signal is given) KEEP lldb attached:
     continue the process asynchronously and wait for the harness to touch `hold_signal` before
     detaching. This is what fixes the ~6 s LeaveLost — detaching releases the Battle.net auto-sign-in
     (FACT #11124), so lldb must stay attached from before the sign-in would fire until the client is
     seated. hold_signal implies join=True (the swapped NetConnect is needed for the real connect).
     ready_signal, if given, is touched once the inject is done and the process is continued, so the
-    harness knows it may send JoinGame (a file handshake, robust against lldb's stdout buffering)."""
+    harness knows it may send JoinGame (a file handshake, robust against lldb's stdout buffering).
+    start_guard keeps the attach through game start with a StartGuard (the game-start clock latch) and
+    then detaches by itself once the client runs; hold_signal still cuts the hold short (teardown).
+    force_networked (with start_guard) also makes the guard route the client's actions to the host
+    (provider tag TCPN, stamped at the first in-game action flush)."""
     import os
     if hold_signal:
         join = True
@@ -238,18 +364,40 @@ def run(debugger, gameinfo_hex, ip='127.0.0.1', port=None, shim_vtable=None, joi
 
     if hold_signal:
         # Stay attached and let the game run so the harness's JoinGame{gameId:1} drives the join
-        # through the swapped NetConnect, while lldb's attachment holds the sign-in. Detach only
-        # once the harness touches hold_signal (the client is seated) or the hold times out.
+        # through the swapped NetConnect, while lldb's attachment holds the sign-in. Detach once the
+        # harness touches hold_signal (the client is seated, or teardown), the start guard is done
+        # (the client runs after game start), or the hold times out.
         if os.path.exists(hold_signal):
             os.remove(hold_signal)
+        guard = StartGuard(target, process, slide, force_networked) if start_guard else None
         debugger.SetAsync(True)
         process.Continue()
         if ready_signal:
             with open(ready_signal, 'w') as f:
                 f.write('ready')
-        print('HELD: injected and listed; process continued, lldb holding the sign-in', flush=True)
+        print('HELD: injected and listed; process continued, lldb holding the sign-in'
+              + (' and guarding the game-start clock latch' if guard else ''), flush=True)
         end = time.time() + hold_timeout
-        while time.time() < end and not os.path.exists(hold_signal):
-            time.sleep(0.5)
+        while time.time() < end and not os.path.exists(hold_signal) and not (guard and guard.done):
+            if process.GetState() in (lldb.eStateExited, lldb.eStateCrashed, lldb.eStateDetached):
+                return
+            if guard:
+                guard.service()
+                time.sleep(0.02)
+            else:
+                time.sleep(0.5)
+        if guard:
+            # Remove the breakpoints with the process stopped; detaching resumes it.
+            if process.GetState() == lldb.eStateRunning:
+                process.Stop()
+                while process.GetState() == lldb.eStateRunning:
+                    time.sleep(0.005)
+            guard.disarm()
         process.Detach()
-        print('DETACHED' + ('' if os.path.exists(hold_signal) else ' (hold timed out)'), flush=True)
+        if os.path.exists(hold_signal):
+            reason = ''
+        elif guard and guard.done:
+            reason = ' (the client runs; start guard done)'
+        else:
+            reason = ' (hold timed out)'
+        print('DETACHED' + reason, flush=True)

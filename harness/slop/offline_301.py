@@ -34,6 +34,16 @@ HOLD_TIMEOUT = 3600
 # provider is slow (~40 s on a live client), and the provider-creation retry can run it twice, so
 # this must comfortably exceed a double scan plus the AddOrUpdateGame call.
 READY_TIMEOUT = 300
+# Keep each client's lldb through game start to stop it latching its game clock (loop_listing_301
+# StartGuard, wc3-re 2026-10-22): on one machine the second client otherwise sits in game state 6 from
+# the first step — clock frozen at 25 ms, no library beat. The driver detaches by itself once the
+# client runs, so this only extends the attach over the lobby and the load.
+START_GUARD = True
+# With the start guard, also route each client's actions to the host: at the first in-game action
+# flush the guard stamps the provider tag TCPN (go+0xc8e0). Left at LOOP, a client runs its own
+# actions locally and never sends them, so the clients never see each other's actions and the first
+# one (the map's start-up sync) desyncs the game (wc3-re, live 2026-10-22).
+FORCE_NETWORKED = True
 
 
 def launch_blocked_reason(config):
@@ -115,7 +125,7 @@ def method_a_join(session, number, pid, gameinfo, ip='127.0.0.1', port=None, con
     # (not a pipe), so the long-lived process never blocks on a full stdout pipe.
     script = (f"script loop_listing_301.run(lldb.debugger, {gameinfo.hex()!r}, ip={ip!r}, port={port!r}, "
               f"join=True, ready_signal={str(ready)!r}, hold_signal={str(detach)!r}, "
-              f"hold_timeout={HOLD_TIMEOUT})")
+              f"hold_timeout={HOLD_TIMEOUT}, start_guard={START_GUARD}, force_networked={FORCE_NETWORKED})")
     proc = subprocess.Popen(
         ['lldb', '--batch', '-p', str(pid), '-o', f'command script import {driver}', '-o', script],
         stdout=open(log, 'w'), stderr=subprocess.STDOUT, start_new_session=True)
@@ -154,6 +164,10 @@ def method_a_join(session, number, pid, gameinfo, ip='127.0.0.1', port=None, con
     end = time.time() + 75
     while time.time() < end:
         if seated():
+            if START_GUARD:
+                # The driver holds on through game start and detaches by itself once the client
+                # runs; the hold stays registered so session.stop() can still cut it short.
+                return
             # DETACH-AFTER-JOIN (the 3.0.0-activator pattern): lldb was only needed for the inject.
             # The persistent hold is what throttled the client (Rosetta+debugserver starve a big
             # map's load). We attach LATE — well after the ~11 s auto-sign-in has already fired and
