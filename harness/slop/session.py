@@ -112,6 +112,10 @@ class Session:
         self.folders = [config.data_for(i) / 'CustomMapData' for i in range(config.clients)]
         # The slot each client plays, in slot order: client 0 plays the first of them
         self.client_slots = []
+        # Per slot: the lowest file-channel command name the next command may use (file_command)
+        self._next_command_name = {}
+        # The last file-channel command id: ids must rise, as a client runs only a higher one than it ran
+        self._last_command_id = 0
         self.artifacts = config.runs / f"{time.strftime('%Y%m%d-%H%M%S')}-{name}"
         self.server = webui.Server(config.server)
         self.started_server = False
@@ -252,6 +256,7 @@ class Session:
         config = self.config
         for folder in self.folders:
             trace.clear(folder)
+        self._next_command_name = {}  # a new game's library polls from the first name again
         if self.solo:
             return self._play_solo(timeout)
         self._start_host()
@@ -592,13 +597,19 @@ class Session:
 
     def file_command(self, client, line, ahead=4):
         """Runs a command as that client's own player through the file channel: no host seat
-        needed, only the library. `ahead`: how many half-second polls from now it is picked up."""
+        needed, only the library. `ahead`: how many of the library's polls from now it is picked up."""
         self._need_library()
         slot = self.client_slots[client]
         folder = trace.polling_folder(self.folders, slot)
-        names = folder and trace.write_command(folder, slot, line, int(time.time() * 1000) % 10**9, ahead)
+        # From the clock, so a later session's commands outrank an earlier one's, and never equal to the
+        # last: two commands in the same millisecond would share an id, and the second would not run
+        command_id = max(int(time.time() * 1000) % 10**9, self._last_command_id + 1)
+        names = folder and trace.write_command(folder, slot, line, command_id, ahead,
+                                               self._next_command_name.get(slot, 0))
         if names is None:
             raise TestFailed(f'client {client} is not polling for commands')
+        self._next_command_name[slot] = names[0] + 1
+        self._last_command_id = command_id
 
     def units(self, player, client=0, timeout=15):
         """A player's units, listed by the library: [{id, type, x, y, life, order}]."""

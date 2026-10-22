@@ -145,12 +145,15 @@ def parse_fields(line):
     return out
 
 
-def write_command(folder, slot, line, command_id, ahead=4):
+def write_command(folder, slot, line, command_id, ahead=4, first=0):
     """Drops a command for the file channel of the client playing that slot: a preload file that
     sets the carrier tooltip, in the few names just ahead of the one that client is polling (a
     name polled while missing is never read again). The client runs it as its own player.
-    `ahead` is how many polls (half a second each) past the announced one the names start.
-    Returns the names written, or None when no game is polling."""
+    `ahead` is how many polls (the library's POLL_SECONDS each) past the announced one the names start.
+    `first` is the lowest name to use: past the previous command's first name, so a command
+    written before the client has read the last one queues behind it instead of overwriting it
+    (the client reads one name a poll, in order). Returns the names written, or None when no
+    game is polling."""
     folder = pathlib.Path(folder)
     beat = folder / f'{BEAT}-p{slot}.txt'
     polling = 0
@@ -165,7 +168,8 @@ def write_command(folder, slot, line, command_id, ahead=4):
             b'\tcall PreloadStart()\r\n'
             b'\tcall Preload( "")\ncall BlzSetAbilityTooltip(\'ANcl\', "' + payload + b'", 0)\n//" )\r\n'
             b'\tcall PreloadEnd( 0.0 )\r\n\nendfunction\n\n\r\n')
-    names = range(polling + ahead, polling + ahead + spread)
+    start = max(polling + ahead, first)
+    names = range(start, start + spread)
     for number in names:
         (folder / f'{COMMAND_FILE}-p{slot}-{number:04d}.txt').write_bytes(body)
     for old in folder.glob(f'{COMMAND_FILE}-p{slot}-*.txt'):

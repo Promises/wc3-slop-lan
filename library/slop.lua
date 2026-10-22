@@ -45,7 +45,8 @@ do
     local MAX_CHUNKS = 2000
     local FLUSH_SECONDS = 5
     local TICK_SECONDS = 0.1
-    local POLL_SECONDS = 0.5
+    -- The file channel reads one command a poll, so this is its rate; a poll reads a local file only
+    local POLL_SECONDS = 0.1
     -- The ability tooltip a command file sets and the poll reads back
     local CARRIER_ABILITY = 'ANcl'
 
@@ -617,7 +618,8 @@ do
         listen()
         if Slop.files then
             every(POLL_SECONDS, poll)
-            every(1, function() pcall(announce) end)
+            -- As often as it polls: the harness aims a command a few polls past the one announced
+            every(POLL_SECONDS, function() pcall(announce) end)
         end
         Slop.note('slop', string.format('started v%d seat=%s prefix=%s', Slop.version, tostring(Slop.seat), Slop.prefix))
     end
