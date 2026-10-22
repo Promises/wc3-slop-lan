@@ -433,8 +433,15 @@ class Session:
             subprocess.run(['kill', '-9', str(lldb_pid)], capture_output=True)
         self.methoda_holds = []
         self.methoda_pids = []
-        for pid in set(self.client_pids) | set(self.launched):
+        clients = set(self.client_pids) | set(self.launched)
+        for pid in clients:
             subprocess.run(['kill', '-9', str(pid)], capture_output=True)
+        # The game's browser and its helper processes (they run the webui page) outlive a killed
+        # client for seconds; start() already insists the game is ours alone, so all of them go.
+        browser = self._browser_dir()
+        if browser:
+            subprocess.run(['pkill', '-9', '-f', re.escape(str(browser))], capture_output=True)
+        self._wait_gone(clients, browser)
         if self.started_activator:
             subprocess.run(['pkill', '-f', re.escape(self.config.activator.name)], capture_output=True)
         if self.started_server:
@@ -443,6 +450,46 @@ class Session:
         if self.saved:
             STATE.unlink(missing_ok=True)
         self.log(f'stopped; artifacts in {self.artifacts}')
+
+    def _browser_dir(self):
+        """The game's own BlizzardBrowser folder (macOS: next to Warcraft III.app), if there is one."""
+        if self.config.windows_build:
+            return None
+        folder = self.config.game.parents[3] / 'BlizzardBrowser'
+        return folder if folder.is_dir() else None
+
+    def _wait_gone(self, pids, browser=None, timeout=30):
+        """Waits until killed clients are gone, and every process of the game's browser (which runs
+        their webui page): a page still alive checks in again, and the next start would take it for
+        its own client - the dead client's port, so no pid to find. What will not go is named, not
+        waited on for good."""
+        def alive(pid):
+            try:
+                os.waitpid(pid, os.WNOHANG)  # reap our own launches, or they linger as zombies
+            except ChildProcessError:
+                pass
+            try:
+                os.kill(pid, 0)
+            except ProcessLookupError:
+                return False
+            except PermissionError:
+                pass
+            return True
+
+        def browsers():
+            if not browser:
+                return []
+            out = subprocess.run(['pgrep', '-f', re.escape(str(browser))], capture_output=True, text=True).stdout
+            return [int(pid) for pid in out.split()]
+
+        end = time.time() + timeout
+        left = [True]
+        while left and time.time() < end:
+            left = [pid for pid in pids if alive(pid)] + browsers()
+            if left:
+                time.sleep(0.25)
+        if left:
+            self.log(f'clients still running after {timeout}s: {", ".join(map(str, left))}')
 
     def save(self):
         """What `slop down` and later commands need to find this session again."""
