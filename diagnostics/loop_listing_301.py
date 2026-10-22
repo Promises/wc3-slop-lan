@@ -51,6 +51,9 @@ NET_GLOBAL, GAME_OBJECT = 0x102456fa8, 0x1100
 GAME_STATE, GAME_CLOCK, STATE_RUNNING = 0x2a74, 0x4870, 4
 STATE6_WRITES, STATE6_WRITE_LEN = (0x10123a1d7, 0x10123a3e6), 12
 GUARD_POLL = 2.0  # seconds between looks at a client that never hits the latch (it reached 4 itself)
+# State 4 right at the start can still be followed by 5 and the latch; a client counts as running
+# on its own only once its clock is this far on (the latch comes within the first steps, ~25 ms).
+RUNNING_CLOCK_MS = 2000
 # Action routing (wc3-re, live 2026-10-22). go+0xc8e0 is the game's provider tag, and the turn flush in
 # the step function (0x101239daa) and the action-submit overflow flush (0x10123ef61) read it every
 # time: LOOP or NONE -> 0x101236710, which runs the turn's own actions locally; anything else -> the
@@ -59,9 +62,8 @@ GUARD_POLL = 2.0  # seconds between looks at a client that never hits the latch 
 # carry) routes them to the host. The guard stamps it at the first of those reads, which only run once
 # the game is on (state >= 4) - so before the first action is flushed, and never in the lobby: the tag
 # also steers the lobby, and stamped there it can keep a client from finishing the lobby handshake.
-# Each read is `mov eax, dword [<go register> + 0xc8e0]`.
 PROVIDER_TAG, TAG_NETWORKED = 0xc8e0, 0x5443504e  # 'TCPN'
-TAG_READS = ((0x101239daa, 'r12'), (0x10123ef61, 'r15'))  # the turn flush, the submit overflow flush
+TAG_READS = (0x101239daa, 0x10123ef61)  # the turn flush, the submit overflow flush
 ROUTING_GRACE = 60.0  # seconds to wait for the first flush once the clock is handled, then give up
 
 
@@ -182,15 +184,17 @@ class StartGuard:
     def __init__(self, target, process, slide, force_networked=False):
         self.process, self.slide, self.target = process, slide, target
         self.force_networked = force_networked
-        create = lambda address: target.BreakpointCreateByAddress(address + slide)
-        self.breakpoints = [create(address) for address in STATE6_WRITES]
-        self.ids = {bp.GetID() for bp in self.breakpoints}
-        self.tag_reads = {}  # breakpoint id -> (breakpoint, register holding go)
-        if force_networked:
-            for address, register in TAG_READS:
-                bp = create(address)
-                self.breakpoints.append(bp)
-                self.tag_reads[bp.GetID()] = (bp, register)
+        # A stop is told apart by the breakpoint id it reports, and nothing is taken from the stopped
+        # frame: under Rosetta a breakpoint hit within moments of the last stop can come back with that
+        # stop's frame (PC and registers). So the game object is read from memory, and the latch's skip
+        # goes to the known address after the write.
+        self.sites = {}  # breakpoint id -> unslid address
+        self.breakpoints, self.latch_breakpoints, self.tag_breakpoints = [], [], []
+        for address in STATE6_WRITES + (TAG_READS if force_networked else ()):
+            bp = target.BreakpointCreateByAddress(address + slide)
+            self.sites[bp.GetID()] = address
+            self.breakpoints.append(bp)
+            (self.tag_breakpoints if address in TAG_READS else self.latch_breakpoints).append(bp)
         self.hits = 0
         self.clock_done = False
         self.routed = False
@@ -221,25 +225,26 @@ class StartGuard:
             for thread in process:
                 if thread.GetStopReason() != lldb.eStopReasonBreakpoint:
                     continue
-                bp = thread.GetStopReasonDataAtIndex(0)
-                frame = thread.GetFrameAtIndex(0)
-                pc = frame.GetPC()
-                if bp in self.ids:
-                    game = frame.FindRegister('r12').GetValueAsUnsigned()
+                site = self.sites.get(thread.GetStopReasonDataAtIndex(0))
+                game = self._game()
+                if site is None or game is None:
+                    continue
+                if site in STATE6_WRITES and not self.hits:
                     process.WriteMemory(game + GAME_STATE, struct.pack('<I', STATE_RUNNING), error)
-                    frame.SetPC(pc + STATE6_WRITE_LEN)
+                    thread.GetFrameAtIndex(0).SetPC(site + self.slide + STATE6_WRITE_LEN)
+                    for latch_bp in self.latch_breakpoints:
+                        latch_bp.SetEnabled(False)  # a client latches once, at the start
                     self.hits += 1
                     self._clock_handled()
-                    print(f'START GUARD: state-6 latch at {pc - self.slide:#x} -> state {STATE_RUNNING} '
+                    print(f'START GUARD: state-6 latch at {site:#x} -> state {STATE_RUNNING} '
                           f'({"ok" if error.Success() else error})', flush=True)
-                elif bp in self.tag_reads and not self.routed:
-                    game = frame.FindRegister(self.tag_reads[bp][1]).GetValueAsUnsigned()
+                elif site in TAG_READS and not self.routed:
                     was = process.ReadMemory(game + PROVIDER_TAG, 4, error)[::-1].decode(errors='replace')
                     process.WriteMemory(game + PROVIDER_TAG, struct.pack('<I', TAG_NETWORKED), error)
-                    for tag_bp, _ in self.tag_reads.values():
+                    for tag_bp in self.tag_breakpoints:
                         tag_bp.SetEnabled(False)  # one stamp is enough: the tag stays
                     self.routed = True
-                    print(f'START GUARD: first action flush at {pc - self.slide:#x}: provider tag {was} -> TCPN '
+                    print(f'START GUARD: first action flush at {site:#x}: provider tag {was} -> TCPN '
                           f'({"ok" if error.Success() else error})', flush=True)
             if not self.clock_done and self._running():
                 self._clock_handled()
@@ -250,15 +255,20 @@ class StartGuard:
             self.next_look = time.time() + GUARD_POLL
             process.Stop()  # the look itself happens on the stop, above
 
-    def _running(self):
+    def _game(self):
+        """The game object, read from memory (go = *NET_GLOBAL + GAME_OBJECT), or None."""
         error = lldb.SBError()
         base = self.process.ReadPointerFromMemory(NET_GLOBAL + self.slide, error)
-        if not error.Success() or not base:
+        return base + GAME_OBJECT if error.Success() and base else None
+
+    def _running(self):
+        error = lldb.SBError()
+        game = self._game()
+        if game is None:
             return False
-        game = base + GAME_OBJECT
         state = self.process.ReadUnsignedFromMemory(game + GAME_STATE, 4, error)
         clock = self.process.ReadUnsignedFromMemory(game + GAME_CLOCK, 4, error)
-        if error.Success() and state == STATE_RUNNING and clock > 0:
+        if error.Success() and state == STATE_RUNNING and clock >= RUNNING_CLOCK_MS:
             print(f'START GUARD: running on its own (state {state}, clock {clock} ms)', flush=True)
             return True
         return False
