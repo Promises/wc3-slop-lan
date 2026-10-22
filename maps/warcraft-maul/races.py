@@ -668,6 +668,9 @@ LOOT_BOXER_BUILDER = 'u043'
 # Either way the Loot Boxer gets an item for a roll of 1-100.
 LOOT_BOXES = ['u044', 'u045', 'u047', 'u046', 'u048', 'u049', 'u04A', 'u04B', 'u04C']
 LOOT_BOX_OPENED = 4
+# Opening the boxes: how long each may take (commands through a hidden host's file channel run a
+# couple a second), and when an open order nobody answered is given again
+OPEN_SECONDS_PER_BOX, OPEN_ORDER_RETRY = 6, 15
 # How many of each tier the test builds: 38 rolls in all (red's lane holds 39), most of them in
 # the tiers whose loot is worth having
 LOOT_BOX_COUNTS = {1: 6, 2: 3, 3: 3, 4: 3, 5: 3, 6: 5, 7: 5, 8: 5, 9: 5}
@@ -734,11 +737,11 @@ def build_in_red_lane(game, builder_type, plan, findings):
     return placed
 
 
-def test_loot_boxer(game):
+def test_loot_boxer(game, difficulty=100):
     """Loot Boxer: every box turns into a tower of the pool (tiers 4-9 once opened), and gives
     the Loot Boxer an item of its tier's table for a roll of 1-100 (the map logs each roll)."""
     findings = Findings()
-    maul.start(game)
+    maul.start(game, difficulty)
     # Random-only: picked directly only because the game is in Debug mode (its Dev tab)
     boxer = maul.pick(game, RED, LOOT_BOXER)
     findings.check(boxer['type'] == LOOT_BOXER_BUILDER, f"the pick gave a {boxer['type']}, not {LOOT_BOXER_BUILDER}")
@@ -759,13 +762,18 @@ def test_loot_boxer(game):
         # Tiers 1-3 turn into towers when built; the higher boxes are opened once they stand
         closed = [(tier, spot) for tier, spot in placed if tier >= LOOT_BOX_OPENED]
         boxes, opened = {}, set()
+        ordered = {}  # spot -> (when its open order was last given, its refusals seen by then)
         orders_before = len(game.events('order'))
 
         def open_the_finished():
             # A box is filled with mana when first seen, and ordered open from the next look on:
             # in a test run, opening in the same tick as the mana was set was refused, and a tick
-            # later it was not. A refused order is given again on the next look
-            issued = {line.split()[-3] for line in game.events('order')[orders_before:] if line.endswith(' channel issued')}
+            # later it was not. A refused order is given again on the next look; one not answered
+            # yet only after OPEN_ORDER_RETRY seconds - through the file channel (a hidden host) an
+            # answer takes seconds, and an order given on every look would queue faster than it runs
+            events = game.events('order')[orders_before:]
+            issued = {line.split()[-3] for line in events if line.endswith(' channel issued')}
+            refused = [line.split()[-3] for line in events if line.endswith(' channel rejected')]
             units = game.units(RED)
             for tier, spot in closed:
                 if spot in opened:
@@ -773,14 +781,19 @@ def test_loot_boxer(game):
                 if spot in boxes and str(boxes[spot]) in issued:
                     opened.add(spot)
                 elif spot in boxes:
-                    game.order(RED, boxes[spot], 'channel')
+                    refusals = refused.count(str(boxes[spot]))
+                    if (spot not in ordered or refusals > ordered[spot][1]
+                            or time.time() - ordered[spot][0] > OPEN_ORDER_RETRY):
+                        game.order(RED, boxes[spot], 'channel')
+                        ordered[spot] = (time.time(), refusals)
                 else:
                     box = at(units, spot)
                     if box is not None and box['type'] == LOOT_BOXES[tier - 1]:
                         boxes[spot] = box['id']
                         game.cmd(RED, f'.mana {box["id"]} {tier - LOOT_BOX_OPENED + 1}')
             return len(opened) == len(closed)
-        game.wait(f'{len(closed)} box(es) of tier {LOOT_BOX_OPENED}-9 to stand, and be opened', open_the_finished, 90)
+        game.wait(f'{len(closed)} box(es) of tier {LOOT_BOX_OPENED}-9 to stand, and be opened', open_the_finished,
+                  max(90, OPEN_SECONDS_PER_BOX * len(closed)))
         game.wait(f'{len(placed)} box(es) to give loot', lambda: len(game.events('lootbox')[before:]) >= len(placed), 30)
     except TestFailed as error:
         findings.append(f'stopped: {error}')
@@ -841,6 +854,38 @@ ELEMENTS = {'A0BO': ('Water', 'absorb', 'n01R'), 'A0BS': ('Fire', 'acidbomb', 'n
 # Each rune gets 2 of the 6 at random, so one has a given element 1 time in 3: 20 runes without
 # it happen 3 times in 10,000
 RUNES = 20
+
+
+
+# The Loot Boxer stress: waves sent through red's lane once its boxes stand as towers, at a difficulty
+# where every creep gets a random ability (from 300)
+STRESS_DIFFICULTY = 300
+STRESS_WAVES = range(1, 31)
+STRESS_WAVE_SECONDS = 300
+
+
+def test_loot_boxer_under_waves(game):
+    """Loot Boxer under fire, a stress test of the random number generator: the Loot Boxer test (a
+    roll for every box's loot) at difficulty 300, then every wave from 1 to 30 sent through red's
+    lane - each creep with a random ability, every attack rolling its damage and chances - with the
+    lives raised so the game is never lost. The two games roll for minutes; check_in_step then
+    compares them beat by beat, so any roll that came out differently shows as the trace line where
+    they parted. A wave's start is its own 'wave' trace line: the towers can kill a small one
+    between two heartbeats, so no beat need ever show it spawning."""
+    test_loot_boxer(game, STRESS_DIFFICULTY)
+    game.cmd(RED, '-lives 1000000')
+    game.cmd(RED, '.casts')
+    for wave in STRESS_WAVES:
+        game.cmd(RED, f'-wave {wave}')
+        game.wait_for(f'the current wave to be {wave}', lambda beat: beat.get('wave') == wave)
+        started = len(game.events('wave'))
+        game.cmd(RED, '-start')
+        game.wait(f'wave {wave} to start', lambda: len(game.events('wave')) > started, 30)
+        # Over: a heartbeat from after the start shows none spawning (an older one would too)
+        begun = int(game.events('wave')[started].split()[1][1:])
+        game.wait_for(f'wave {wave} to be over',
+                      lambda beat: beat['tick'] > begun and beat.get('spawning') is False,
+                      timeout=STRESS_WAVE_SECONDS)
 
 
 def test_elementalist_runes(game):
