@@ -553,7 +553,14 @@ do
             local from = GetPlayerId(GetTriggerPlayer())
             local data = BlzGetTriggerSyncData() or ''
             if BlzGetTriggerSyncPrefix() == SELF_PREFIX then
-                Slop.run(from, data)
+                -- "as <player> <line>": a command for a player no client plays (a creep player,
+                -- say), sent by one client and run as that player on every client alike
+                local as, line = data:match('^as (%d+) (.*)$')
+                if as then
+                    Slop.run(tonumber(as), line)
+                else
+                    Slop.run(from, data)
+                end
             elseif from == Slop.seat then
                 local index, line = data:match('^(%d+) (.*)$')
                 if index then

@@ -18,7 +18,8 @@
     the seat is listened to. This is what `slop cmd` uses, and it needs an active host;
   - **from a file**: a client polls its own CustomMapData for command files and sends what it
     finds as its own player. This works with a hidden host, or with no host at all (a Battle.net
-    game). `slop file` writes these files.
+    game). `slop file` writes these files. A line `as <player> <line>` runs as that player
+    instead - for a player no client plays, such as a creep player - still on every client alike.
 - **One way out: the trace.** Numbered chunks `slop-trace-p<slot>-NNNN.txt` in CustomMapData,
   flushed every second. Every file the library writes or reads carries the slot of the player
   that client plays, so the clients' files are easy to tell apart (each client still needs a

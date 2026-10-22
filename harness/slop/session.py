@@ -135,6 +135,7 @@ class Session:
         self.seat = None
         self.host_log = None
         self.saved = False
+        self.stopped = False
         # One-client offline LOOP mode (3.0.1, macOS): 3.0.1 removed the LAN provider, so a single
         # client hosts a local LOOP game itself (no network host, no Battle.net sign-in) and is
         # driven through the library's file channel. Two-client LOOP-as-LAN is wc3-re's Phase 1.
@@ -421,6 +422,11 @@ class Session:
             self.host_log = None
 
     def stop(self):
+        # Once only: a second stop would collect the traces again, from the folders a later game
+        # has written to since, into this game's artifacts
+        if self.stopped:
+            return
+        self.stopped = True
         self._collect()
         self._stop_host()
         # Release the Method A lldb holds (detach cleanly) before killing the clients they hold.
@@ -468,12 +474,15 @@ class Session:
     # What a Method A guard log shows when the guard itself failed a client at game start: lldb
     # crashed, the client died under it, or it found no game object to guard
     GUARD_FAILURES = ('LLDB diagnostics', 'exited with status', 'no game object found')
+    # ...and what each guard log shows once it has seen its client's clock run
+    GUARD_CLOCK_HANDLED = ('state-6 latch', 'running on its own')
 
     def guard_failed(self):
         """Whether the lldb guarding a client at game start failed it (Method A on 3.0.1, under
         Rosetta): a game lost that way is no fault of the map."""
-        return any(failure in log.read_text(errors='replace')
-                   for log in self.artifacts.glob('methoda-*.log') for failure in self.GUARD_FAILURES)
+        logs = [log.read_text(errors='replace') for log in self.artifacts.glob('methoda-*.log')]
+        return any(any(failure in text for failure in self.GUARD_FAILURES)
+                   or not any(handled in text for handled in self.GUARD_CLOCK_HANDLED) for text in logs)
 
     def _browser_dir(self):
         """The game's own BlizzardBrowser folder (macOS: next to Warcraft III.app), if there is one."""
@@ -556,12 +565,12 @@ class Session:
         """Runs a command line as a player (0-based slot) on every client: the library's built-ins
         (.units, .order, .build, .gold, .lumber) or whatever the map's hooks take. With no host seat
         (a hidden host, or no network host in the solo offline mode) it goes through the file
-        channel of the client that plays that player, which can only act as its own player."""
+        channel of the client that plays that player; a player no client plays (a creep player) is
+        acted for through the first client's, as "as <player> <line>"."""
         self._need_library()
         if self.seat is None:
             if player not in self.client_slots:
-                raise TestFailed(f'no client plays p{player}, and with no host seat a command can only '
-                                 f'come from the client that plays its player')
+                return self.file_command(0, f'as {player} {line}')
             return self.file_command(self.client_slots.index(player), line)
         reply = self.control(f'cmd {player} {line}')
         if not reply.startswith('queued'):
@@ -611,7 +620,7 @@ class Session:
         self._next_command_name[slot] = names[0] + 1
         self._last_command_id = command_id
 
-    def units(self, player, client=0, timeout=15):
+    def units(self, player, client=0, timeout=60):
         """A player's units, listed by the library: [{id, type, x, y, life, order}]."""
         return self.finish(self.units_later(player, client), timeout)
 

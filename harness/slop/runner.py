@@ -38,6 +38,11 @@ def load_tests(config: Config):
     return cases
 
 
+# Fresh starts a test gets when the lldb guarding a client at game start fails it (about one start
+# in seven under Rosetta)
+START_ATTEMPTS = 3
+
+
 def _game_for(config, name, session, reuse, log):
     """A fresh game for the next test: on the clients already up when it can, else from scratch."""
     quiet = lambda text: log(f'    {text}')
@@ -48,16 +53,16 @@ def _game_for(config, name, session, reuse, log):
             quiet(f'could not reuse the clients ({str(problem).splitlines()[0]}); starting over')
     if session is not None:
         session.stop()
-    for attempt in (1, 2):
+    for attempt in range(1, START_ATTEMPTS + 1):
         fresh = Session(config, name, log=quiet)
         try:
             return fresh.start(timeout=900)
         except Exception:
             fresh.stop()
             # The lldb guarding a client at game start fails now and then under Rosetta (3.0.1
-            # Method A); that is no fault of the map, so such a start gets one more go
-            if attempt == 1 and fresh.guard_failed():
-                quiet('the game-start guard failed a client; starting over once')
+            # Method A); that is no fault of the map, so such a start gets another go
+            if attempt < START_ATTEMPTS and fresh.guard_failed():
+                quiet(f'the game-start guard failed a client; starting over ({attempt + 1} of {START_ATTEMPTS})')
                 continue
             raise
         except BaseException:
