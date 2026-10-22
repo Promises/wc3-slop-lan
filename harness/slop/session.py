@@ -289,6 +289,8 @@ class Session:
             self.server.command(number, 'lanjoin', gameName=self.game_name, keepProvider=True)
         self._wait(lambda: self.control('status').startswith('Playing'), timeout, 'the game to start')
         self.client_slots = sorted(int(pid) - 1 for pid in re.findall(r'\| p(\d+) ', self.control('status')))
+        if self.library and config.start_commands:
+            self._send_start_commands()
         if self.library and not self.soak:
             # 120 s, not 30: a cross-machine client's trace reaches this machine only through the
             # mirror sync, so its first heartbeat lands a sync-round later than a local client's.
@@ -571,13 +573,30 @@ class Session:
         """A line everyone sees on screen; the map does not."""
         return self.control(f'chat {text}')
 
-    def file_command(self, client, line):
+    def _send_start_commands(self, timeout=10):
+        """The config's start_commands, each as its player the moment that player's client polls
+        for commands - a map's own start-up may want something within its first seconds (Warcraft
+        Maul decides its host at 3 s). Through the host's seat if there is one, else the file
+        channel, aimed at the next polls but one."""
+        for player, line in self.config.start_commands:
+            if self.seat is not None:
+                self.cmd(player, line)
+            else:
+                if player not in self.client_slots:
+                    raise TestFailed(f'start command for p{player}, which no client plays: {line}')
+                client = self.client_slots.index(player)
+                self._wait(lambda: trace.polling_folder(self.folders, player) is not None, timeout,
+                           f'client {client} to poll for commands')
+                self.file_command(client, line, ahead=2)
+            self.log(f'start command as p{player}: {line}')
+
+    def file_command(self, client, line, ahead=4):
         """Runs a command as that client's own player through the file channel: no host seat
-        needed, only the library."""
+        needed, only the library. `ahead`: how many half-second polls from now it is picked up."""
         self._need_library()
         slot = self.client_slots[client]
         folder = trace.polling_folder(self.folders, slot)
-        names = folder and trace.write_command(folder, slot, line, int(time.time() * 1000) % 10**9)
+        names = folder and trace.write_command(folder, slot, line, int(time.time() * 1000) % 10**9, ahead)
         if names is None:
             raise TestFailed(f'client {client} is not polling for commands')
 

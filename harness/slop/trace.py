@@ -145,10 +145,11 @@ def parse_fields(line):
     return out
 
 
-def write_command(folder, slot, line, command_id):
+def write_command(folder, slot, line, command_id, ahead=4):
     """Drops a command for the file channel of the client playing that slot: a preload file that
     sets the carrier tooltip, in the few names just ahead of the one that client is polling (a
     name polled while missing is never read again). The client runs it as its own player.
+    `ahead` is how many polls (half a second each) past the announced one the names start.
     Returns the names written, or None when no game is polling."""
     folder = pathlib.Path(folder)
     beat = folder / f'{BEAT}-p{slot}.txt'
@@ -158,7 +159,7 @@ def write_command(folder, slot, line, command_id):
             polling = max(polling, int(found.group(1)))
     if polling == 0:
         return None
-    ahead, spread = 4, 8
+    spread = 8
     payload = f'CMD:{command_id}:{line}'.replace('"', "'").encode()
     body = (b'function PreloadFiles takes nothing returns nothing\n\r\n'
             b'\tcall PreloadStart()\r\n'

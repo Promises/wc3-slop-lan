@@ -24,6 +24,11 @@ mode = "hidden"
 [clients]
 count = 2
 names = ["red", "blue"]
+# Red is the host, for the settings command (-s) every Debug-mode test starts with. The map finds
+# its host from syncs it sends 0.5 s into the game, which the 3.0.1 Method A clients lose (an
+# action submitted in the first ~50 ms never reaches the network), so with a hidden host it would
+# find none and start a vote at 3 s instead; this reports red's lobby wait before that.
+start_commands = ["0 @host-lobby:999999"]
 
 [tests]
 # The basics first, then every Beginner race and the secondary race (races.py, about 45 minutes),

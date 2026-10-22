@@ -55,6 +55,8 @@ class Config:
     # [clients]
     clients: int = 2
     names: list = field(default_factory=lambda: ['red', 'blue'])
+    # Commands run as a player as soon as the game is on, before any test: [(player, line)]
+    start_commands: list = field(default_factory=list)
     # [tests]
     tests_files: list = field(default_factory=list)
     # configuration.toml [game]
@@ -234,7 +236,7 @@ def load(explicit=None, map_name=None):
     known = {'map': {'file', 'folder', 'build', 'build_dir'},
              'host': {'mode', 'seat', 'prefix', 'control', 'binary'},
              'library': {'inject'},
-             'clients': {'count', 'names'},
+             'clients': {'count', 'names', 'start_commands'},
              'tests': {'file'}}
     for section, values in raw.items():
         if section == 'game':
@@ -265,6 +267,11 @@ def load(explicit=None, map_name=None):
     config.inject = bool(get('library', 'inject', config.inject))
     config.clients = int(get('clients', 'count', config.clients))
     config.names = list(get('clients', 'names', config.names))
+    for entry in get('clients', 'start_commands', []):
+        player, _, line = str(entry).partition(' ')
+        if not player.isdigit() or not line:
+            raise ConfigError(f'{path.name}: clients.start_commands entries are "<player> <line>", not {entry!r}')
+        config.start_commands.append((int(player), line))
     files = get('tests', 'file', [])
     config.tests_files = [resolve(f) for f in ([files] if isinstance(files, str) else files)]
     _load_game(config)

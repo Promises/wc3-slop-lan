@@ -51,6 +51,7 @@ inject = true                  # put slop.lua into the staged copy (Lua maps; JA
 [clients]
 count = 2                      # 1 or 2
 names = ["red", "blue"]        # player names, one per client
+start_commands = []           # "<player> <line>" run as that player as soon as the game is on
 
 [tests]
 file = "tests.py"              # or a list: ["tests.py", "races.py"]
