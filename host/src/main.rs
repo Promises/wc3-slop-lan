@@ -120,7 +120,12 @@ fn parse_host(args: &[String]) -> std::result::Result<HostArgs, String> {
 
 #[tokio::main]
 async fn main() {
-    tracing_subscriber::fmt().with_max_level(tracing::Level::INFO).init();
+    // SLOP_HOST_LOG=debug also logs every relayed action and every packet the host does not handle
+    let level = match std::env::var("SLOP_HOST_LOG").as_deref() {
+        Ok("debug") => tracing::Level::DEBUG,
+        _ => tracing::Level::INFO,
+    };
+    tracing_subscriber::fmt().with_max_level(level).init();
     let args: Vec<String> = std::env::args().skip(1).collect();
     let outcome = match args.first().map(String::as_str) {
         Some("host") => match parse_host(&args[1..]) {
