@@ -6,7 +6,8 @@
     session.check_in_step()
     session.stop()
 
-What works depends on the config: an active host can act (cmd, type); a hidden one only relays.
+What works depends on the config: an active host can act (cmd, type); a hidden one only relays,
+and cmd then goes through the clients' file channels instead.
 The map library (injected into the staged map) is what makes commands do anything and what
 writes the trace everything is read back from; without it a session still checks the host saw
 no desync. See docs/harness.md.
@@ -482,11 +483,15 @@ class Session:
 
     def cmd(self, player, line):
         """Runs a command line as a player (0-based slot) on every client: the library's built-ins
-        (.units, .order, .build, .gold, .lumber) or whatever the map's hooks take. With no network
-        host (the solo offline mode) it goes through the library's file channel instead."""
+        (.units, .order, .build, .gold, .lumber) or whatever the map's hooks take. With no host seat
+        (a hidden host, or no network host in the solo offline mode) it goes through the file
+        channel of the client that plays that player, which can only act as its own player."""
         self._need_library()
-        if self.host_pid is None:
-            return self.file_command(player, line)
+        if self.seat is None:
+            if player not in self.client_slots:
+                raise TestFailed(f'no client plays p{player}, and with no host seat a command can only '
+                                 f'come from the client that plays its player')
+            return self.file_command(self.client_slots.index(player), line)
         reply = self.control(f'cmd {player} {line}')
         if not reply.startswith('queued'):
             raise TestFailed(f'the host refused "{line}": {reply}')
