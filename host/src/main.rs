@@ -33,6 +33,8 @@ const USAGE: &str = "usage:
       --map-path <path>        the map as the game names it (default: maps\\... from a Maps folder)
       --name <game name>       default: the map's file name
       --control <port>         the control port (default: 8778)
+      --handicap <slot>=<pct>  an occupied slot's lobby handicap, 1-100 (default 100; a lobby's menu
+                               offers 50-100, the slot table takes any); repeatable
       --break-map-check <field> diagnostics: break path|size|crc|xoro|sha1 in the map check
       --xoro <hex>             diagnostics: send this map checksum instead
   wc3-slop-lan inject --map <file> --out <file> [--seat <slot|auto>] [--prefix <prefix>]
@@ -73,6 +75,7 @@ struct HostArgs {
     control: u16,
     break_map_check: Option<String>,
     xoro: Option<u32>,
+    handicaps: Vec<(usize, u8)>,
     players: Vec<String>,
 }
 
@@ -88,6 +91,7 @@ fn parse_host(args: &[String]) -> std::result::Result<HostArgs, String> {
         control: 8778,
         break_map_check: None,
         xoro: None,
+        handicaps: vec![],
         players: vec![],
     };
     let mut it = args.iter();
@@ -107,6 +111,16 @@ fn parse_host(args: &[String]) -> std::result::Result<HostArgs, String> {
             "--prefix" => out.prefix = value()?,
             "--control" => out.control = value()?.parse().map_err(|_| "--control takes a port")?,
             "--break-map-check" => out.break_map_check = Some(value()?),
+            "--handicap" => {
+                let spec = value()?;
+                let (slot, pct) = spec.split_once('=').ok_or("--handicap takes <slot>=<percent>")?;
+                let slot = slot.parse().map_err(|_| "--handicap: the slot is a number")?;
+                let pct: u8 = pct.parse().map_err(|_| "--handicap: the percent is a number")?;
+                if !(1..=100).contains(&pct) {
+                    return Err("--handicap: the percent is 1-100".into());
+                }
+                out.handicaps.push((slot, pct));
+            }
             "--xoro" => out.xoro = Some(u32::from_str_radix(value()?.trim_start_matches("0x"), 16).map_err(|_| "--xoro takes hex")?),
             flag if flag.starts_with("--") => return Err(format!("unknown option {}", flag)),
             name => out.players.push(name.to_string()),
@@ -226,7 +240,11 @@ async fn run_host(host: HostArgs) -> Result<()> {
         host.map.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "slop".into())
     });
     let seat_slot = if host.active { Some(host.seat.resolve(&facts)?) } else { None };
-    let slots = Slots::build(&facts, host.players.len(), seat_slot)?;
+    let mut slots = Slots::build(&facts, host.players.len(), seat_slot)?;
+    for &(slot, pct) in &host.handicaps {
+        slots.set_handicap(slot, pct)?;
+        tracing::info!("slot {} handicap {}%", slot, pct);
+    }
     let seat = seat_slot.map(|slot| Seat { slot, name: host.seat_name.clone(), prefix: host.prefix.clone() });
     match seat_slot {
         Some(slot) => tracing::info!("the host is active: it plays slot {} as {}", slot, host.seat_name),

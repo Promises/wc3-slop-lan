@@ -63,6 +63,17 @@ impl Slots {
         Ok(Slots { info, layout: map.layout, player_ids })
     }
 
+    /// Sets an occupied slot's handicap (1-100 %; a lobby's menu offers 50-100), which every client reads with
+    /// GetPlayerHandicap - a map can take settings through it from whoever hosts the lobby.
+    pub fn set_handicap(&mut self, index: usize, percent: u8) -> Result<(), String> {
+        let slot = self.info.slot_mut(index).ok_or(format!("no slot {}", index))?;
+        if slot.slot_status != SlotStatus::Occupied {
+            return Err(format!("slot {} is not occupied, so it has no handicap to set", index));
+        }
+        slot.handicap = percent;
+        Ok(())
+    }
+
     /// A slot table packet (SlotInfo or SlotInfoJoin, which starts with one) with the map's layout.
     pub fn with_layout(&self, mut packet: Packet) -> Packet {
         let mut bytes = packet.payload.to_vec();
