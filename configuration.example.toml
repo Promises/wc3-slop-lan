@@ -39,6 +39,11 @@ launcher = []
 # The web UI server the page reports to. The harness writes it into the page it installs.
 server = "http://127.0.0.1:8777"
 
+# 3.0.1 on macOS (Method A, docs/setup-301-macos.md): the Warcraft III 3.0.0.24268 macOS binary
+# the two-client LAN join copies its TCP shim from (".../Warcraft III.app/Contents/MacOS/Warcraft
+# III"). Not shipped: supply your own. Empty or unset: a 3.0.1 two-client run stops with an error.
+shim_source = "${WC3_300_MACOS:-}"
+
 
 # Linux + Wine (two clients share the one prefix; see docs/porting.md): wine-staging 11.6 or newer, not Proton
 #

@@ -5,6 +5,8 @@
 - **macOS**, with Warcraft III installed in `/Applications/Warcraft III`, at version 3.0.0.24268.
   Other builds are refused, because activation depends on the exact game binary; see
   [protocol.md](protocol.md).
+  For **3.0.1.24371**, which needs a different route (Method A), follow
+  [setup-301-macos.md](setup-301-macos.md) instead.
 - **Python 3.11 or later.** The harness uses only the standard library.
 - **Rust** ([rustup.rs](https://rustup.rs)), Xcode's command line tools
   (`xcode-select --install`) and **CMake** (`brew install cmake`), to build the host. StormLib

@@ -111,6 +111,16 @@ def polling_folder(folders, slot):
     return next((f for f in _folders(folders) if (f / f'{BEAT}-p{slot}.txt').exists()), None)
 
 
+def polling(folder, slot):
+    """The command file the client playing that slot polls next (its heartbeat's cmdpoll), or 0 when
+    its heartbeat file has none yet: the library makes the file before it first writes one."""
+    beat = pathlib.Path(folder) / f'{BEAT}-p{slot}.txt'
+    if not beat.exists():
+        return 0
+    return max((int(found.group(1)) for found in re.finditer(r'cmdpoll=(\d+)', beat.read_text(errors='replace'))),
+               default=0)
+
+
 CREATED = re.compile(r'p(\d+) id=(\d+) type=(\S+) at=(-?\d+),(-?\d+)(?: tag=(\S+))?')
 
 
@@ -155,12 +165,8 @@ def write_command(folder, slot, line, command_id, ahead=4, first=0):
     (the client reads one name a poll, in order). Returns the names written, or None when no
     game is polling."""
     folder = pathlib.Path(folder)
-    beat = folder / f'{BEAT}-p{slot}.txt'
-    polling = 0
-    if beat.exists():
-        for found in re.finditer(r'cmdpoll=(\d+)', beat.read_text(errors='replace')):
-            polling = max(polling, int(found.group(1)))
-    if polling == 0:
+    polled = polling(folder, slot)
+    if polled == 0:
         return None
     spread = 8
     payload = f'CMD:{command_id}:{line}'.replace('"', "'").encode()
@@ -168,11 +174,11 @@ def write_command(folder, slot, line, command_id, ahead=4, first=0):
             b'\tcall PreloadStart()\r\n'
             b'\tcall Preload( "")\ncall BlzSetAbilityTooltip(\'ANcl\', "' + payload + b'", 0)\n//" )\r\n'
             b'\tcall PreloadEnd( 0.0 )\r\n\nendfunction\n\n\r\n')
-    start = max(polling + ahead, first)
+    start = max(polled + ahead, first)
     names = range(start, start + spread)
     for number in names:
         (folder / f'{COMMAND_FILE}-p{slot}-{number:04d}.txt').write_bytes(body)
     for old in folder.glob(f'{COMMAND_FILE}-p{slot}-*.txt'):
-        if int(old.stem.rsplit('-', 1)[-1]) < polling:
+        if int(old.stem.rsplit('-', 1)[-1]) < polled:
             old.unlink(missing_ok=True)
     return list(names)

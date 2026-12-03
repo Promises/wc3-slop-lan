@@ -49,6 +49,8 @@ class Config:
     seat: str = 'auto'
     prefix: str = 'slop'
     control: int = 8778
+    # Lobby handicaps the host gives slots, as a host bot's lobby would: ['13=52', ...]
+    handicaps: list = field(default_factory=list)
     host_binary: pathlib.Path = REPO / 'host/target/debug/wc3-slop-lan'
     # [library]
     inject: bool = True
@@ -59,8 +61,12 @@ class Config:
     start_commands: list = field(default_factory=list)
     # [tests]
     tests_files: list = field(default_factory=list)
+    # [replay]
+    replay: pathlib.Path | None = None
     # configuration.toml [game]
     configuration: pathlib.Path | None = None
+    # The 3.0.0.24268 macOS binary Method A's TCP shim is copied from ([game] shim_source)
+    shim_source: pathlib.Path | None = None
     game: pathlib.Path | None = None
     webui_dir: pathlib.Path | None = None
     data: pathlib.Path | None = None
@@ -234,10 +240,11 @@ def load(explicit=None, map_name=None):
     path = find(explicit, map_name)
     raw = tomllib.loads(path.read_text())
     known = {'map': {'file', 'folder', 'build', 'build_dir'},
-             'host': {'mode', 'seat', 'prefix', 'control', 'binary'},
+             'host': {'mode', 'seat', 'prefix', 'control', 'binary', 'handicap'},
              'library': {'inject'},
              'clients': {'count', 'names', 'start_commands'},
-             'tests': {'file'}}
+             'tests': {'file'},
+             'replay': {'file'}}
     for section, values in raw.items():
         if section == 'game':
             raise ConfigError(f'{path.name}: [game] belongs in {CONFIGURATION.name} at the repo root '
@@ -262,6 +269,11 @@ def load(explicit=None, map_name=None):
     config.seat = str(get('host', 'seat', config.seat))
     config.prefix = get('host', 'prefix', config.prefix)
     config.control = int(get('host', 'control', config.control))
+    for spec in get('host', 'handicap', []):
+        slot, _, percent = str(spec).partition('=')
+        if not slot.isdigit() or not percent.isdigit() or not 1 <= int(percent) <= 100:
+            raise ConfigError(f'{path.name}: host.handicap entries are "<slot>=<1-100>", not {spec!r}')
+        config.handicaps.append(str(spec))
     if get('host', 'binary'):
         config.host_binary = resolve(get('host', 'binary'))
     config.inject = bool(get('library', 'inject', config.inject))
@@ -272,6 +284,9 @@ def load(explicit=None, map_name=None):
         if not player.isdigit() or not line:
             raise ConfigError(f'{path.name}: clients.start_commands entries are "<player> <line>", not {entry!r}')
         config.start_commands.append((int(player), line))
+    # [replay] file: a .w3g the one client plays back (the replay mode: no host, no lobby; its map
+    # is [map] file, staged at Maps/ where the replay names it)
+    config.replay = resolve(get('replay', 'file'))
     files = get('tests', 'file', [])
     config.tests_files = [resolve(f) for f in ([files] if isinstance(files, str) else files)]
     _load_game(config)
@@ -282,6 +297,9 @@ def load(explicit=None, map_name=None):
         raise ConfigError(f'{path.name}: host.seat is a slot number or "auto"')
     if not 1 <= config.clients <= 2:
         raise ConfigError(f'{path.name}: clients.count is 1 or 2')
+    if config.replay is not None and (config.clients != 1 or not config.replay.is_file()):
+        raise ConfigError(f'{path.name}: a replay is played by one client (clients.count = 1), from '
+                          f'an existing file, not {config.replay}')
     if len(config.names) < config.clients:
         raise ConfigError(f'{path.name}: clients.names needs a name per client')
     return config
@@ -306,3 +324,4 @@ def _load_game(config):
     config.args = [_expand(str(a)) for a in game['args']]
     config.launcher = [_expand(str(a)) for a in game['launcher']]
     config.server = game['server'].rstrip('/')
+    config.shim_source = resolve('shim_source') if game.get('shim_source') and _expand(game['shim_source']) else None

@@ -9,14 +9,16 @@ this file is the runtime half. Build this up in steps: probe (read-only) first, 
   lldb -b -o "command script import diagnostics/loop_lan_mac.py" -o "process attach --pid <pid>" \
        -o "script loop_lan_mac.probe(lldb.debugger)"
 """
+import os
 import struct
 
 import lldb
 
 # Where the clean LTCP NetConnect lives in the 3.0.0 macOS archive (its two calls get relinked to the
 # running build's parse_addr/tcp_connect). 80 position-independent bytes; E8 rel32 at +0x22 and +0x39.
-LTCP_ARCHIVE = ("/Users/henningberge/Archives/WarcraftIII-3.0.0.24268/"
-                "Warcraft III/_retail_/x86_64/Warcraft III.app/Contents/MacOS/Warcraft III")
+# The archive's binary (".../Warcraft III.app/Contents/MacOS/Warcraft III"), from $WC3_300_MACOS: not
+# shipped (Blizzard's code), each machine supplies its own.
+LTCP_ARCHIVE = os.environ.get("WC3_300_MACOS", "")
 SHIM_OFF, SHIM_LEN = 0x112d460, 0x50  # file offset (vmaddr 0x10112d460 - base), length
 CALL_PARSE, CALL_TCP = 0x22, 0x39     # offsets of the two E8 calls within the shim
 
@@ -99,6 +101,8 @@ def webui(debugger):
 def _shim_for(slide, site):
     """The 80-byte LTCP NetConnect from the archive, with its two calls relinked to the running
     build's parse_addr/tcp_connect for a shim placed at runtime address `site`."""
+    if not LTCP_ARCHIVE:
+        raise RuntimeError("set WC3_300_MACOS to the Warcraft III 3.0.0.24268 macOS binary")
     with open(LTCP_ARCHIVE, "rb") as f:
         f.seek(SHIM_OFF)
         shim = bytearray(f.read(SHIM_LEN))

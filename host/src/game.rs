@@ -83,6 +83,8 @@ pub struct Game {
     pending: Vec<PlayerAction>,
     last_tick: Instant,
     ticks: u64,
+    /// The game time the ticks sent so far add up to (ms): the sum of their time steps
+    game_ms: u64,
     /// Holding ticks back until a player catches up
     waiting: bool,
     started: Instant,
@@ -113,6 +115,7 @@ impl Game {
             pending: vec![],
             last_tick: Instant::now(),
             ticks: 0,
+            game_ms: 0,
             waiting: false,
             started: Instant::now(),
         }
@@ -362,8 +365,15 @@ impl Game {
                 let step = now.duration_since(self.last_tick).as_millis().min(MAX_STEP_MS) as u16;
                 self.last_tick = now;
                 let actions = std::mem::take(&mut self.pending);
+                // (a turn with actions: its number, the game time before it, its step and each
+                // player's action block in the order they came)
+                if !actions.is_empty() {
+                    let blocks: Vec<String> = actions.iter().map(|a| format!("p{}:{}", a.player_id, hex(&a.data))).collect();
+                    tracing::info!("turn {} at={} step={} {}", self.ticks, self.game_ms, step, blocks.join(" "));
+                }
                 self.broadcast(&Packet::with_payload(IncomingAction(TimeSlot { time_increment_ms: step, actions }))?);
                 self.ticks += 1;
+                self.game_ms += step as u64;
             }
             _ => {}
         }
