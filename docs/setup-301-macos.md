@@ -37,28 +37,76 @@ sign-in screen. If an authentication screen appears where none should be, it sto
   from it, and nothing is run from it. Keep it anywhere outside the 3.0.1 install.
 - **No saved Battle.net account in the game.** With none, the client's automatic sign-in has
   nothing to sign in with.
-- **Xcode command line tools** (`xcode-select --install`), for `lldb` and the compilers. `lldb`
-  must be allowed to attach to the game:
-  - `sudo DevToolsSecurity -enable` turns on developer mode.
-  - The test machine's game binary is ad-hoc signed with the `com.apple.security.get-task-allow`
-    entitlement (`codesign -dv --entitlements - "/Applications/Warcraft III/_retail_/x86_64/Warcraft III.app"`
-    shows it).
-  - **Whether a stock install needs re-signing for that is not verified.** If `methoda-1.log`
-    shows the attach refused, the binary's signature is the first thing to check.
-- **Python 3.11 or later** for the harness, which uses only the standard library. The `lldb`
-  side runs inside `lldb`'s own Python.
+- **Xcode command line tools** (`xcode-select --install`), for `lldb`, `codesign`, `dwarfdump`
+  and the compilers. `lldb` must be allowed to attach to the game: `sudo DevToolsSecurity -enable`,
+  and **the game re-signed** (below).
+- **Python 3.11 or later** for the harness, which uses only the standard library. macOS's own
+  `/usr/bin/python3` (3.9) is too old for it. The `lldb` side runs inside `lldb`'s own Python
+  (3.9 with Xcode's tools), which is fine for that side.
 - **Rust** ([rustup.rs](https://rustup.rs)) and **CMake** (`brew install cmake`), to build the
   host.
 - **Write access to the game's `_retail_/webui` folder.** The harness installs its page there.
 
 ## Setup
 
+### 1. Check the game's build
+
 ```sh
+GAME="/Applications/Warcraft III/_retail_/x86_64/Warcraft III.app"
+/usr/libexec/PlistBuddy -c "Print :CFBundleVersion" "$GAME/Contents/Info.plist"   # 3.0.1.24371
+dwarfdump --uuid "$GAME/Contents/MacOS/Warcraft III"
+# UUID: 33F72782-9152-3526-A9BB-6A8293C0D5DC (x86_64)   <- the one the driver checks
+```
+
+Run the same two lines on the 3.0.0 app; its `CFBundleVersion` must be `3.0.0.24268`.
+
+### 2. Let `lldb` attach: re-sign the 3.0.1 app
+
+A stock install carries Blizzard's signature, under Blizzard's team, without the
+`com.apple.security.get-task-allow` entitlement. Without that entitlement `lldb` can't attach,
+and Method A can't start. Re-sign the app ad hoc with the entitlement:
+
+```sh
+cat > get-task-allow.plist <<'EOF'
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>com.apple.security.get-task-allow</key>
+    <true/>
+</dict>
+</plist>
+EOF
+codesign --force --sign - --entitlements get-task-allow.plist "$GAME"
+```
+
+Check it:
+
+```sh
+codesign -dv --entitlements - "$GAME"
+# Signature=adhoc, TeamIdentifier=not set, and a line: [Key] com.apple.security.get-task-allow
+codesign --verify --strict "$GAME"   # no output: valid
+```
+
+- This re-signs only the app's own code. Its frameworks keep Blizzard's signatures, which is how
+  the tested machines run.
+- **Redo it after every game update.** An update, or the Battle.net launcher's "Scan and
+  Repair", puts Blizzard's signature back.
+- The 3.0.0 binary is only read as a file, so it needs no re-signing.
+- If you'd rather not change the installed app, copy it first (`ditto`) and point `[game] binary`
+  at the copy.
+
+### 3. Python, Rust and the host
+
+```sh
+brew install python@3.13 cmake          # or any Python 3.11+ (e.g. `uv python install 3.13`)
+python3 --version                       # 3.11 or later: ./slop runs on `python3`
+curl https://sh.rustup.rs -sSf | sh     # if cargo is missing
 git clone git@github.com:Promises/wc3-slop-lan.git
 cd wc3-slop-lan
 (cd host && cargo build)
 
-# the 3.0.0.24268 binary for the shim (or set [game] shim_source in configuration.toml)
+# 4. the 3.0.0.24268 binary for the shim (or set [game] shim_source in configuration.toml)
 export WC3_300_MACOS="/path/to/WarcraftIII-3.0.0/Warcraft III/_retail_/x86_64/Warcraft III.app/Contents/MacOS/Warcraft III"
 
 ./slop check
@@ -142,3 +190,65 @@ replay's map must be the config's `[map] file`.
 - **The Windows 3.0.1 build** isn't covered by Method A; see [porting.md](porting.md).
 - **Battle.net:** the harness never signs in, and Method A depends on that. The test machine also
   blocks Battle.net's port in its firewall. That isn't required, but it is how this was tested.
+
+## Troubleshooting
+
+Each test's artifacts are in `maps/<map>/.slop/<time>-<test>/`:
+
+| file | what it holds |
+|---|---|
+| `host.log` | the host: the lobby, who joined, every tick checked, desyncs |
+| `methoda-<n>.log` | client n's `lldb` side: attach, provider found, shim, listing, `HELD`, the start guard's lines, `DETACHED` |
+| `webui.log` | the page's traffic: screens, `JoinGame`, the game's answers |
+| `trace-p<slot>` | the map library's trace (Lua maps) |
+| `replay-hold-1.log` | replay mode: the one client's `lldb` side |
+
+The game's own log is `~/Library/Application Support/Blizzard/Warcraft III/Logs/War3Log.txt`
+(the second client's is under `.slop/client-2/`).
+
+**A client sits at the sign-in screen.**
+- `LOGIN_DOORS` is normal: Method A joins from there while `lldb` holds it.
+- `AUTHENTICATION_OVERLAY` means a sign-in is running, and the harness stops. Usual causes:
+  - a saved Battle.net account (remove it);
+  - `lldb` not attached (`methoda-<n>.log` shows why, usually the signature, step 2);
+  - a hold that ended early.
+
+**"no LOOP provider" or a long wait after attaching.** Finding the game's LOOP provider scans the
+heap, which takes about 40 s on a live client and may run twice. That is normal; the harness
+waits up to 300 s. If it still fails, the page didn't create the provider: see `webui.log` for
+`InitializeLocalNetProvider`.
+
+**A desync at the first sync.** The clients didn't send each other's actions.
+- Each `methoda-<n>.log` should show `START GUARD: ... provider tag ... -> TCPN`. If one doesn't,
+  that client ran its actions locally.
+- Check that `lldb` was still attached through the load: `DETACHED` should come only after the
+  guard's lines.
+
+**The clock latch (state 6).** `START GUARD: WARNING state 6 (the game paused)` means a client
+paused the game at its start. That happens when its window isn't active and the game isn't
+networked yet. Stamping at the map's load (the default) prevents it; with `SLOP_STAMP_AT_LOAD=0`
+it can come back. Keep `-nowfpause` in `[game] args`.
+
+**A window over the clients.** Another app's window over a client's window takes the clicks on
+the game's UI there (the command card, buttons), even a small floating panel. Tests that send
+input need the clients' windows clear; tests that don't are not affected.
+
+**"Warcraft III is already running" (a stale run).** The harness won't start while any game
+client runs. A run that was cut short can leave its clients, `lldb` and the host behind.
+
+**Killing a stuck run.** First `./slop down`, which stops what the last session saved. What's
+left, by hand:
+
+```sh
+pkill -9 -f "Warcraft III.app/Contents/MacOS/Warcraft III"   # the clients
+pkill -9 -f "lldb --batch -p"                                # Method A's lldb
+pkill -9 debugserver                                         # a debugserver a crashed lldb left
+pkill -f "wc3-slop-lan host"                                 # the host
+pkill -f "harness/webui/server.py"                           # the web UI server
+```
+
+- A `debugserver` left behind keeps its client stopped, and even `kill -9` waits for it, so
+  kill the `debugserver` first.
+- These match every such process on the machine: only use them when no other Warcraft III or
+  debugging session of yours is running.
+
