@@ -139,7 +139,11 @@ class Session:
         # One-client offline LOOP mode (3.0.1, macOS): 3.0.1 removed the LAN provider, so a single
         # client hosts a local LOOP game itself (no network host, no Battle.net sign-in) and is
         # driven through the library's file channel. Two-client LOOP-as-LAN is wc3-re's Phase 1.
-        self.solo = not config.windows_build and config.build_line == '3.0.1' and config.clients == 1
+        # Replay mode (3.0.1, macOS, [replay] file): the one client plays back a .w3g, held at the
+        # login screen by an lldb attach as Method A holds its clients; no host, no lobby
+        self.replay = config.replay is not None
+        self.solo = (not config.windows_build and config.build_line == '3.0.1' and config.clients == 1
+                     and not self.replay)
         # Numbers the create requests, so each takes only its own units (create_later)
         self._create_tags = 0
 
@@ -165,7 +169,21 @@ class Session:
             raise RuntimeError(blocked)
         self.artifacts.mkdir(parents=True, exist_ok=True)
         ensure_host_binary(config, self.log)
+        if self.replay:
+            # (staged among the user's own maps and replays: a different file of the same name is
+            # never written over there; Maps/slop is the harness's own, rewritten every run)
+            import filecmp
+            staged = [(config.replay, config.data / 'Replays' / config.replay.name)]
+            if config.map_folder != 'slop':
+                staged.append((config.map_file, self.staged_map))
+            for source, target in staged:
+                if target.exists() and not filecmp.cmp(source, target, shallow=False):
+                    raise RuntimeError(f'{target} exists and differs from {source}: not overwritten')
         self._stage()
+        if self.replay:
+            # (the replay where the game's replay list looks: <data>/Replays)
+            (config.data / 'Replays').mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(config.replay, config.data / 'Replays' / config.replay.name)
 
         self.started_server = self.server.ensure(self.artifacts / 'webui.log')
         if config.windows_build:
@@ -258,6 +276,8 @@ class Session:
         for folder in self.folders:
             trace.clear(folder)
         self._next_command_name = {}  # a new game's library polls from the first name again
+        if self.replay:
+            return self._play_replay(timeout)
         if self.solo:
             return self._play_solo(timeout)
         self._start_host()
@@ -337,6 +357,67 @@ class Session:
         self.log(f'game {self.game_name} is on (one client, offline LOOP, driven through the library file channel)')
         self.save()
 
+    def _play_replay(self, timeout):
+        """Replay mode: the one client plays back config.replay. It is held at the login screen by an
+        lldb attach (offline_301.replay_attach, Method A's hold, with the slot log when asked), put
+        on the local provider (InitializeLocalNetProvider, no sign-in), and given ReplayGetGames on
+        its Replays folder, ReplaySelect and ReplayLaunch, the replay named as the game lists it.
+        The client sits on LOGIN_DOORS, as a Method A client does; an AUTHENTICATION_OVERLAY (a
+        sign-in under way) stops it at once (abort_if_authenticating), and stop() kills it."""
+        config = self.config
+        self.seat = None
+        self.client_slots = [0]
+        self.abort_if_authenticating()
+        replays = config.data / 'Replays'
+        offline_301.replay_attach(self, 1, self.client_pids[0])
+        self.server.command(1, 'trace', quiet=True, room=20000)
+        # (SLOP_REPLAY_NO_LOCAL=1: without the local provider first, to see whether the replay
+        # needs it or is cut short by it)
+        if os.environ.get('SLOP_REPLAY_NO_LOCAL') != '1':
+            self.server.command(1, 'raw', message='InitializeLocalNetProvider', payload={})
+        self.server.command(1, 'raw', message='ReplayGetGames', payload={'subdirectory': str(replays) + '/'})
+        listed = self._await_message('ReplayList', 30)
+        (self.artifacts / 'replay-list.txt').write_text(listed)
+        wanted = config.replay.name
+        name = next((n for n in re.findall(r'"(?:fileName|name|replay)"\s*:\s*"([^"]+)"', listed)
+                     if n.endswith(wanted) or wanted.endswith(n)), wanted)
+        self.server.command(1, 'raw', message='ReplaySelect', payload={'replay': name})
+        selected = self._await_message('OnReplaySelected', 30)
+        (self.artifacts / 'replay-selected.txt').write_text(selected)
+        self.server.command(1, 'raw', message='ReplayLaunch', payload={'replay': name})
+        self.log(f'replay {name} launched (one client, held at the login screen, local provider)')
+        # (SLOP_REPLAY_DETACH=1: lldb lets go once the replay's game is on, as Method A does once its
+        # clients run; the slot log is dumped then)
+        if os.environ.get('SLOP_REPLAY_DETACH') == '1':
+            end = time.time() + 90
+            while time.time() < end and 'DISABLED_SCREEN' not in self._screens():
+                self.abort_if_authenticating()
+                time.sleep(0.5)
+            for _, detach in self.methoda_holds:
+                detach.write_text('go')
+            self.log('replay hold released once the game was on')
+        self.save()
+
+    def _await_message(self, message, timeout):
+        """The newest traffic line naming `message`, waiting up to `timeout` s; a sign-in on screen
+        stops it."""
+        end = time.time() + timeout
+        while time.time() < end:
+            self.abort_if_authenticating()
+            for line in reversed(self.server.log(1, 400)):
+                if message in line:
+                    return line
+            time.sleep(0.5)
+        raise TestFailed(f'no {message} from the client within {timeout} s')
+
+    def abort_if_authenticating(self):
+        """Replay mode's hard stop: an authentication screen (a sign-in under way) on any client
+        raises at once; the caller's stop() kills the client. LOGIN_DOORS, where a held client
+        rests, is not one."""
+        if 'AUTHENTICATION_OVERLAY' in self._screens():
+            raise RuntimeError('an authentication screen is on: the replay mode stops here and kills '
+                               'the client (it never signs in)')
+
     def _refuse_if_signing_in(self):
         """Stop, never interact, if any client is on a Battle.net sign-in screen. The harness must
         never type credentials or click into a sign-in (3.0.1 has no offline menus yet — FACT
@@ -396,6 +477,8 @@ class Session:
                    '--control', str(config.control), '--prefix', config.prefix, '--host', config.host_mode]
         if config.active:
             command += ['--seat', config.seat]
+        for spec in config.handicaps:
+            command += ['--handicap', spec]
         command += config.names[:config.clients]
         self.host_log = open(self.artifacts / 'host.log', 'w')
         self.host_pid = subprocess.Popen(command, cwd=REPO, stdout=self.host_log, stderr=subprocess.STDOUT,
@@ -599,8 +682,11 @@ class Session:
                 if player not in self.client_slots:
                     raise TestFailed(f'start command for p{player}, which no client plays: {line}')
                 client = self.client_slots.index(player)
-                self._wait(lambda: trace.polling_folder(self.folders, player) is not None, timeout,
-                           f'client {client} to poll for commands')
+                # Its heartbeat file is made before the first poll number is in it, so wait for one
+                def polls():
+                    folder = trace.polling_folder(self.folders, player)
+                    return folder is not None and trace.polling(folder, player) > 0
+                self._wait(polls, timeout, f'client {client} to poll for commands')
                 self.file_command(client, line, ahead=2)
             self.log(f'start command as p{player}: {line}')
 

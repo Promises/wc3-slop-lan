@@ -50,6 +50,13 @@ def check(config):
                                                     ' (cargo build --release --target x86_64-pc-windows-gnu in activator/, or a release)'))
     else:
         (ok if config.webui_dir and config.webui_dir.is_dir() else bad)(f"the game's webui folder {config.webui_dir}")
+        if config.build_line == '3.0.1' and config.clients == 2:
+            # (Method A's TCP shim is copied from a 3.0.0 binary each machine supplies)
+            source = config.shim_source
+            (ok if source and source.is_file() else bad)(
+                f'the 3.0.0.24268 binary for the Method A shim {source or "(not set)"}'
+                + ('' if source and source.is_file() else ' (WC3_300_MACOS or [game] shim_source; '
+                                                          'docs/setup-301-macos.md)'))
     (ok if config.data.is_dir() else bad)(f"the game's data folder {config.data}")
     (ok if config.host_binary.exists() else bad)(f'host {config.host_binary}' + ('' if config.host_binary.exists() else ' (slop up builds it; needs cargo)'))
     for tool in (('pgrep',) if config.windows_build else ('lldb', 'lsof', 'curl')):

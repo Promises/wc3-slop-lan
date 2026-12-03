@@ -10,6 +10,7 @@ none. Artifacts (host log, each client's trace) are kept per test under .slop/ n
 """
 import importlib.util
 import inspect
+import os
 import sys
 import time
 import traceback
@@ -56,7 +57,9 @@ def _game_for(config, name, session, reuse, log):
     for attempt in range(1, START_ATTEMPTS + 1):
         fresh = Session(config, name, log=quiet)
         try:
-            return fresh.start(timeout=900)
+            # (SLOP_START_TIMEOUT: seconds a start may take, 900 by default; a short one gives up
+            # soon on a client whose guard died at load, for the next attempt)
+            return fresh.start(timeout=int(os.environ.get('SLOP_START_TIMEOUT') or 900))
         except Exception:
             fresh.stop()
             # The lldb guarding a client at game start fails now and then under Rosetta (3.0.1

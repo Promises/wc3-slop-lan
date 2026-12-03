@@ -15,6 +15,7 @@ Two steps are left pluggable here for wc3-re to fill:
   - method_a_join: the per-client two-client LAN join (Method A, FACT #11097).
 Flip READY to True and implement reach_offline_menus once the override is confirmed.
 """
+import os
 
 # The one-client SOLO offline mode (3.0.1) still needs a local-offline override that is not found
 # yet (reach_offline_menus below); False keeps that one mode from launching. The TWO-client Method A
@@ -44,6 +45,31 @@ START_GUARD = True
 # actions locally and never sends them, so the clients never see each other's actions and the first
 # one (the map's start-up sync) desyncs the game (wc3-re, live 2026-10-22).
 FORCE_NETWORKED = True
+# With the start guard, also report each pause/resume action a client submits while guarded, with
+# its backtrace and -nowfpause read live (loop_listing_301 SUBMIT): diagnostic, in methoda-N.log.
+# Off by default: a breakpoint on every action submit (lldb crashed once on it, after the latch)
+TRACE_PAUSES = False
+# With the start guard, the provider tag is stamped TCPN at the map's load (its before-config
+# point, after the lobby), so the whole game, the UI made in the load included, is networked by
+# the game's own test, as a real LAN or Battle.net game is from the start (the top bar's
+# "Chat (F12)" shows only in a networked game). The default; SLOP_STAMP_AT_LOAD=0 stamps at the first tick as before, to
+# reproduce older records, which read single player for what the game decides before that tick.
+STAMP_AT_LOAD = os.environ.get('SLOP_STAMP_AT_LOAD', '1') != '0'
+
+
+def shim_source(config):
+    """The Warcraft III 3.0.0.24268 macOS binary Method A takes its TCP shim's code from: [game]
+    shim_source in configuration.toml, by default $WC3_300_MACOS. Not shipped with the harness (it is
+    Blizzard's code): each machine supplies its own."""
+    path = config.shim_source
+    if path is None:
+        raise RuntimeError('Method A needs the Warcraft III 3.0.0.24268 macOS binary for its TCP shim: set '
+                           'WC3_300_MACOS (or [game] shim_source in configuration.toml) to its '
+                           '"Warcraft III.app/Contents/MacOS/Warcraft III" (see docs/setup-301-macos.md)')
+    if not path.is_file():
+        raise RuntimeError(f'the 3.0.0 binary for the TCP shim is not at {path} (WC3_300_MACOS or '
+                           f'[game] shim_source)')
+    return path
 
 
 def launch_blocked_reason(config):
@@ -53,7 +79,16 @@ def launch_blocked_reason(config):
     holding the auto-sign-in, so it is fine to launch."""
     if config.windows_build:
         return None  # Windows (XPS) is Phase 3; its 3.0.1 offline handling is separate
-    if config.build_line == '3.0.1' and config.clients == 1 and not READY:
+    # (the replay mode holds its one client at the login screen as Method A does, and never asks it
+    # to sign in: allowed)
+    # (Method A copies its TCP shim from a 3.0.0 binary the machine supplies: checked before any
+    # client is launched)
+    if config.build_line == '3.0.1' and config.clients == 2:
+        try:
+            shim_source(config)
+        except RuntimeError as missing:
+            return str(missing)
+    if config.build_line == '3.0.1' and config.clients == 1 and not READY and config.replay is None:
         return (f'Warcraft III {config.build_version} one-client offline mode is not wired: the client '
                 f'signs in to Battle.net by itself ~11 s after launch (FeatureFlags enableOfflineMode='
                 f'false, wc3-re FACT #11124) and no local offline override is found yet. The two-client '
@@ -74,6 +109,35 @@ def reach_offline_menus(session, number):
         'reaching offline menus on 3.0.1 is not solved yet (wc3-re FACT #11124): the client '
         'auto-signs-in and there is no offline override wired. The launch guard should have stopped '
         'this before a client was started.')
+
+
+def replay_attach(session, number, pid):
+    """The replay mode's hold: one sustained lldb attach at the login screen, as Method A's (it
+    holds the auto-sign-in), with no shim and no join (loop_listing_301.replay_hold), the slot log
+    patched in when SLOP_SLOT_LOG asks. Returns once it is continued and holding."""
+    import subprocess
+    import time
+
+    from .config import REPO
+
+    driver = REPO / LLDB_DRIVER
+    ready = session.artifacts / f'replay-ready-{number}'
+    detach = session.artifacts / f'methoda-detach-{number}'
+    for marker in (ready, detach):
+        marker.unlink(missing_ok=True)
+    log = session.artifacts / f'replay-hold-{number}.log'
+    script = (f"script loop_listing_301.replay_hold(lldb.debugger, {str(ready)!r}, {str(detach)!r}, "
+              f"{HOLD_TIMEOUT})")
+    proc = subprocess.Popen(
+        ['lldb', '--batch', '-p', str(pid), '-o', f'command script import {driver}', '-o', script],
+        stdout=open(log, 'w'), stderr=subprocess.STDOUT, start_new_session=True)
+    session.methoda_holds.append((proc, detach))
+    end = time.time() + READY_TIMEOUT
+    while time.time() < end and not ready.exists() and proc.poll() is None:
+        time.sleep(0.5)
+    if not ready.exists():
+        tail = ' | '.join(l for l in log.read_text(errors='replace').splitlines() if l.strip())[-600:]
+        raise RuntimeError(f'the replay hold did not come up (client {number}; see {log}): {tail}')
 
 
 def method_a_join(session, number, pid, gameinfo, ip='127.0.0.1', port=None, confirm_seated=None):
@@ -125,7 +189,9 @@ def method_a_join(session, number, pid, gameinfo, ip='127.0.0.1', port=None, con
     # (not a pipe), so the long-lived process never blocks on a full stdout pipe.
     script = (f"script loop_listing_301.run(lldb.debugger, {gameinfo.hex()!r}, ip={ip!r}, port={port!r}, "
               f"join=True, ready_signal={str(ready)!r}, hold_signal={str(detach)!r}, "
-              f"hold_timeout={HOLD_TIMEOUT}, start_guard={START_GUARD}, force_networked={FORCE_NETWORKED})")
+              f"hold_timeout={HOLD_TIMEOUT}, start_guard={START_GUARD}, force_networked={FORCE_NETWORKED}, "
+              f"trace_pauses={TRACE_PAUSES}, stamp_at_load={STAMP_AT_LOAD}, "
+              f"shim_source={str(shim_source(session.config))!r})")
     proc = subprocess.Popen(
         ['lldb', '--batch', '-p', str(pid), '-o', f'command script import {driver}', '-o', script],
         stdout=open(log, 'w'), stderr=subprocess.STDOUT, start_new_session=True)

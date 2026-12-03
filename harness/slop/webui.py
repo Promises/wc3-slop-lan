@@ -60,6 +60,10 @@ class Server:
     def command(self, to, verb, **fields):
         return json.loads(self._open('/command', dict(to=str(to), verb=verb, **fields)))
 
+    def log(self, to, n=200):
+        """The last `n` lines of traffic an instance's page recorded, newest last."""
+        return json.loads(self._open(f'/log?id={to}&n={n}'))
+
     def checked_in(self):
         """Instances whose page has checked in: it only does once its socket to the game is open.
         A client on the Battle.net login screen may not have reported a screen yet, and is ready
