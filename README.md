@@ -37,6 +37,10 @@ It works on any map, at three levels:
 
 Battle.net doesn't have to run, and no login is needed: the clients start offline.
 
+**Warcraft III 3.0.1.24371 on macOS** runs two clients on one Mac too, by a different route
+(Method A: `lldb` stays attached to each client and joins it to the host). It needs a 3.0.0.24268
+macOS binary you supply yourself; see [docs/setup-301-macos.md](docs/setup-301-macos.md).
+
 **Linux + Wine** (the Windows build, one or two clients in one prefix) works too: wine-staging 11.6+ rather
 than Proton, and [slop-activator](activator/) in place of `lldb` - download it from the releases
 or build it here. Setup and pitfalls: [docs/porting.md](docs/porting.md#3-linux--wine). Real
@@ -97,6 +101,7 @@ See [docs/getting-started.md](docs/getting-started.md) and [docs/config.md](docs
 | [manual.md](docs/manual.md) | every step by hand, no harness: useful to see each piece work |
 | [protocol.md](docs/protocol.md) | how it works underneath: discovery, map check, activation |
 | [porting.md](docs/porting.md) | how to get it working on a new game version, Windows, or Linux + Wine |
+| [setup-301-macos.md](docs/setup-301-macos.md) | 3.0.1 on macOS: two clients by Method A, from a fresh clone |
 
 ## Layout
 

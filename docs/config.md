@@ -49,13 +49,19 @@ control = 8778                 # the host's control port
 inject = true                  # put slop.lua into the staged copy (Lua maps; JASS maps run without)
 
 [clients]
-count = 2                      # 1 or 2
+count = 2                      # 1 or 2 (3.0.1 on macOS: 2, or 1 with [replay])
 names = ["red", "blue"]        # player names, one per client
 start_commands = []           # "<player> <line>" run as that player as soon as the game is on
 
 [tests]
 file = "tests.py"              # or a list: ["tests.py", "races.py"]
+
+[replay]
+file = "game.w3g"              # 3.0.1 on macOS: one client plays this replay back (no host, no lobby)
 ```
+
+`host.handicap` (a list of `"<slot>=<1-100>"`) sets occupied slots' lobby handicaps, which every
+client reads with `GetPlayerHandicap`: a map can take settings from the lobby that way.
 
 **`map.file`** is the only part a map usually needs, and only when the map isn't in its
 folder. A build output elsewhere is the typical case: Warcraft Maul's points at the map repo's
@@ -80,6 +86,7 @@ args = ["-editor", "-launch", "-windowmode", "windowed", "-nowfpause"]
 launcher = []                      # put in front of the binary, e.g. ["env", "WINEPREFIX=...", "wine"]
 activator = ""                     # the Windows build: slop-activator.exe (empty: the one built in activator/)
 server = "http://127.0.0.1:8777"   # the web UI server; written into the page when it is installed
+shim_source = "${WC3_300_MACOS:-}" # 3.0.1 on macOS: the 3.0.0.24268 binary Method A's shim comes from
 ```
 
 A `configuration.toml` only needs the keys it changes. For example, this is a whole one:
@@ -95,6 +102,8 @@ map = "warcraft-maul"
   the standard macOS install unless `WC3_GAME` says otherwise.
 - `configuration.example.toml` has Windows and Wine lines, commented out; see
   [porting.md](porting.md).
+- `shim_source` matters only for two 3.0.1 clients on macOS; see
+  [setup-301-macos.md](setup-301-macos.md).
 
 ## Choosing the host mode
 
